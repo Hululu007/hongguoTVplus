@@ -4416,6 +4416,14 @@ class MainActivity: Activity() {
             }
             playerExit=exitPlay
             titleRow.addView(exitPlay,lp(-2,-2))
+            // 系统时钟自动按分钟刷新，两个格式都指定 HH:mm，始终使用 24 小时制。
+            val clock=TextClock(this).apply {
+                format12Hour="HH:mm"; format24Hour="HH:mm"
+                textSize=if(widthDp()<700) 16f else 18f
+                setTextColor(Color.WHITE); includeFontPadding=false; setSingleLine(true)
+                gravity=Gravity.END or Gravity.CENTER_VERTICAL
+            }
+            titleRow.addView(clock,lp(-2,-2).apply { leftMargin=dp(16) })
             // 剧名和当前集数独立放在顶部，底部仅保留播放进度与操作菜单。
             tvPlaybackHeader=column().apply {
                 setPadding(chromeInset,dp(if(heightDp()<450) 12 else 16),chromeInset,dp(20))
