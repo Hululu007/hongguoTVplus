@@ -1,4 +1,7 @@
 import com.android.build.api.artifact.SingleArtifact
+import com.android.build.api.instrumentation.FramesComputationMode
+import com.android.build.api.instrumentation.InstrumentationScope
+import com.hongguotv.buildlogic.Media3PreloadGuard
 import groovy.json.JsonOutput
 import groovy.json.JsonSlurper
 import java.util.Properties
@@ -72,6 +75,15 @@ android {
     kotlinOptions { jvmTarget = "17" }
 }
 androidComponents {
+    onVariants(selector().all()) { variant ->
+        // 在 D8/R8 处理依赖前回补上游保护；标准版与 Android 5 兼容版共用。
+        variant.instrumentation.transformClassesWith(
+            Media3PreloadGuard::class.java, InstrumentationScope.ALL,
+        ) {}
+        variant.instrumentation.setAsmFramesComputationMode(
+            FramesComputationMode.COMPUTE_FRAMES_FOR_INSTRUMENTED_METHODS,
+        )
+    }
     beforeVariants(selector().withFlavor("compatibility" to "android5")) {
         it.enable = buildAndroid5
     }
