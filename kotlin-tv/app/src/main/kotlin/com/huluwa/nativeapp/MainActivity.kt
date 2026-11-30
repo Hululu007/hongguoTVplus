@@ -1251,7 +1251,7 @@ class MainActivity: Activity() {
             val tall=heightDp()>=520
             val roomy=widthDp()>=1100
             val keyboardWidth=if(roomy) 250 else 220
-            val suggestionWidth=if(roomy) 170 else 145
+            val suggestionWidth=searchSuggestionWidthDp()
             val availableWidth=(widthDp()-48f).coerceAtLeast(0f)
             searchColumns=when(mode) {
                 3 -> ((availableWidth-keyboardWidth-suggestionWidth-36f)/118f).toInt().coerceIn(2,gridColumns)
@@ -3090,6 +3090,8 @@ class MainActivity: Activity() {
             }
         }
     }
+    /** TV 联想词加宽一倍，纵向联想栏与横排词条共用宽度。 */
+    private fun searchSuggestionWidthDp()=if(widthDp()>=1100) 340 else 290
     private fun renderSuggest(words: List<String>,key: String="") {
         val container=suggestRow ?: return
         val refocus=container.hasFocus()
@@ -3104,8 +3106,14 @@ class MainActivity: Activity() {
             return
         }
         syncSuggestPanel(true)
-        // setSingleLine 开启横向滚动模式，marquee 才按全文宽度布局滚得起来；仅 maxLines=1 只会截断省略
-        val views=words.map { word -> button(word) { runSearch(word) }.apply { textSize=14f; minHeight=dp(34); setSingleLine(true); marqueeRepeatLimit=-1; ellipsize=android.text.TextUtils.TruncateAt.END; setPadding(dp(10),dp(6),dp(10),dp(6)) } }
+        val suggestionWidth=dp(searchSuggestionWidthDp())
+        val views=words.map { word ->
+            button(word) { runSearch(word) }.apply {
+                textSize=14f; minHeight=dp(34); setSingleLine(false); maxLines=2
+                maxWidth=suggestionWidth; ellipsize=TextUtils.TruncateAt.END
+                setPadding(dp(10),dp(6),dp(10),dp(6))
+            }
+        }
         views.forEachIndexed { index,view ->
             if(suggestVertical) container.addView(view,lp(-1,-2).apply { bottomMargin=dp(4) })
             else container.addView(view,lp().apply { width=LinearLayout.LayoutParams.WRAP_CONTENT; rightMargin=dp(8) })
@@ -3114,14 +3122,11 @@ class MainActivity: Activity() {
             view.nextFocusRightId=if(suggestVertical) resultFirstCard?.id ?: catalogRecycler?.id ?: view.id else views[if(index==views.size-1) index else index+1].id
             view.nextFocusUpId=if(index==0) searchInput?.id ?: View.NO_ID else views[index-1].id
             view.nextFocusDownId=if(index==views.size-1) resultFirstCard?.id ?: catalogRecycler?.id ?: view.id else views[index+1].id
-            // 保留 focusStyle 的焦点绘制，追加词条索引记忆；超长联想词获得焦点时跑马灯滚动全名，失焦回退省略号
+            // 保留 focusStyle 的焦点绘制，追加词条索引记忆。
             val paint=view.onFocusChangeListener
             view.setOnFocusChangeListener { v,focused ->
                 paint?.onFocusChange(v,focused)
                 if(focused) suggestFocusIndex=index
-                view.ellipsize=if(focused) android.text.TextUtils.TruncateAt.MARQUEE else android.text.TextUtils.TruncateAt.END
-                view.isSelected=focused
-                view.marqueeRepeatLimit=-1
             }
         }
         suggestFirst=views.firstOrNull()
