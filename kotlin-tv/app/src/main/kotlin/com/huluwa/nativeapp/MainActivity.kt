@@ -3568,13 +3568,23 @@ class MainActivity: Activity() {
         else body.addView(ImageView(this).apply { setImageResource(R.drawable.exit_placeholder); importantForAccessibility=View.IMPORTANT_FOR_ACCESSIBILITY_NO },
             lp(dp(200),dp(200)).apply { gravity=Gravity.CENTER_HORIZONTAL; bottomMargin=dp(8) })
         val dlg=AlertDialog.Builder(this).setView(TvDialog.card(this,body)).create()
-        TvDialog.styleWindow(this,dlg)
         val buttons=row().apply { gravity=Gravity.CENTER_HORIZONTAL; setPadding(0,dp(14),0,0) }
         val exitButton=TvDialog.capsuleButton(this,"退出不看了") { killOnDestroy=true; library.flush(); dlg.dismiss(); finish() }
         val stayButton=TvDialog.capsuleButton(this,"再看一会儿") { dlg.dismiss() }
+        // 按焦点加粗后的文案预留宽度，确保两个按钮都完整显示为一行。
+        listOf(exitButton,stayButton).forEach { button ->
+            button.setSingleLine(true)
+            val focusedPaint=android.text.TextPaint(button.paint).apply {
+                typeface=Typeface.create(button.typeface,Typeface.BOLD)
+            }
+            button.minWidth=maxOf(button.minWidth,
+                kotlin.math.ceil(focusedPaint.measureText(button.text.toString())).toInt()+button.compoundPaddingLeft+button.compoundPaddingRight)
+        }
         buttons.addView(exitButton,lp(-2,-2).apply { rightMargin=dp(12) })
         buttons.addView(stayButton,lp(-2,-2))
         body.addView(buttons,lp(-2,-2).apply { gravity=Gravity.CENTER_HORIZONTAL; topMargin=dp(14); bottomMargin=dp(6) })
+        // 完整加入按钮后再测量弹框，避免按标题或占位图宽度挤压按钮。
+        TvDialog.styleWindow(this,dlg)
         exitDialog=dlg
         dlg.show()
         stayButton.requestFocus()
