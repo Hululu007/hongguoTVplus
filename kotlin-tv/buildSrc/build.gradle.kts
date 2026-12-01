@@ -16,4 +16,5 @@ java {
 dependencies {
     implementation("com.android.tools.build:gradle-api:8.11.0")
     implementation("org.ow2.asm:asm:9.8")
+    implementation("org.ow2.asm:asm-tree:9.8")
 }

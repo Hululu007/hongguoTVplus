@@ -2,6 +2,7 @@ import com.android.build.api.artifact.SingleArtifact
 import com.android.build.api.instrumentation.FramesComputationMode
 import com.android.build.api.instrumentation.InstrumentationScope
 import com.hongguotv.buildlogic.Media3PreloadGuard
+import com.hongguotv.buildlogic.Media3UnusedController
 import groovy.json.JsonOutput
 import groovy.json.JsonSlurper
 import java.util.Properties
@@ -90,6 +91,12 @@ androidComponents {
     onVariants(selector().withFlavor("compatibility" to "android5")) { variant ->
         // Android 5 不支持 APK v2 签名，兼容版始终保留 v1 签名。
         variant.signingConfig?.enableV1Signing?.set(true)
+    }
+    onVariants(selector().withFlavor("compatibility" to "standard").withBuildType("release")) { variant ->
+        // 播放页和电视首页使用自定义控制栏，标准发行版可裁剪 Media3 内置控制器。
+        variant.instrumentation.transformClassesWith(
+            Media3UnusedController::class.java, InstrumentationScope.ALL,
+        ) {}
     }
     onVariants(selector().withFlavor("compatibility" to "standard")) { variant ->
         val capitalizedName = variant.name.replaceFirstChar { it.uppercaseChar() }
