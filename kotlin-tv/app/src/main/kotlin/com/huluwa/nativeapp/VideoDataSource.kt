@@ -15,7 +15,6 @@ import java.io.RandomAccessFile
 class VideoDataSource(
     private val video: RemoteVideo,
     private val disk: () -> EpisodeDiskCache? = { null },
-    private val readVideo: (Long, Int) -> ByteArray = video::read,
 ): BaseDataSource(!video.isLocal) {
     private var localInput: RandomAccessFile? = null
     private var position=0L
@@ -68,7 +67,7 @@ class VideoDataSource(
             }
         }
         // 按提取器的读取量解密，避免只要几 KB 却同步等待并解密整块 2 MiB。
-        val bytes=readVideo(position,want)
+        val bytes=video.read(position,want)
         if(bytes.isEmpty()) throw java.io.EOFException("视频分段意外结束")
         bytes.copyInto(target,targetOffset)
         position+=bytes.size; remaining-=bytes.size; bytesTransferred(bytes.size); return bytes.size

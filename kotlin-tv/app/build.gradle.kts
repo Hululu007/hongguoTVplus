@@ -14,9 +14,6 @@ fun signingValue(env: String, key: String): String? = System.getenv(env) ?: sign
 // 默认只启用标准版，原有打包入口无需 NDK；显式开启后可以一次生成双包。
 val buildAndroid5 = providers.gradleProperty("HONGGUOTV_BUILD_ANDROID5")
     .map { it.toBooleanStrict() }.getOrElse(false)
-// 默认复用葫芦娃现有对外入口，自建环境可注入自己的后端地址。
-val seekPreviewBaseUrl = providers.gradleProperty("HONGGUOTV_SEEK_PREVIEW_BASE_URL")
-    .getOrElse("http://taihe.678120.cn:8086")
 val standardMinSdk = providers.gradleProperty("HONGGUOTV_MIN_SDK")
     .map { it.toInt() }.getOrElse(24)
 require(standardMinSdk >= 24) { "标准版最低支持 API 24；Android 5 请启用 HONGGUOTV_BUILD_ANDROID5" }
@@ -28,7 +25,6 @@ android {
         applicationId = "com.huluwa.nativeapp"
         minSdk = standardMinSdk
         targetSdk = 36
-        buildConfigField("String", "SEEK_PREVIEW_BASE_URL", JsonOutput.toJson(seekPreviewBaseUrl))
         // 界面为中文；保留中英文库资源，其余语言沿用默认文案。
         resourceConfigurations += listOf("zh", "en")
         versionCode = System.getenv("HONGGUOTV_VERSION_CODE")?.toInt() ?: 12
