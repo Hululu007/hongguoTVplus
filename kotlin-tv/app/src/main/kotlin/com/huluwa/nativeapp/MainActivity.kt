@@ -4363,123 +4363,8 @@ class MainActivity: Activity() {
         retainPlaybackWindow()
         playerScreenOn=true; refreshScreenOn()
         if(!reuse) {
-            root.removeAllViews(); root.setBackgroundColor(Color.BLACK)
-            // 横竖屏共用竖屏已采用的 TextureView，视频输出不再随页面方向切换类型。
-            val view=(layoutInflater.inflate(R.layout.playback_player_view,root,false) as PlayerView).apply {
-                useController=false; resizeMode=frameResizeMode(); isFocusable=false
-                setKeepContentOnPlayerReset(true); setShutterBackgroundColor(Color.BLACK)
-                // 加载圈由页面按首帧与缓冲回调统一控制，沿用竖屏的加载流程。
-                setShowBuffering(PlayerView.SHOW_BUFFERING_NEVER)
-            }
-            playerView=view
-            if(phonePlayerLayout()) {
-                // 手机播放页（竖屏或横屏全屏）：仿第三方参考实现，视频铺满整屏，控件浮在画面上
-                val playerUi=phonePlayerOrCreate
-                phonePlayerRenderedFullscreen=phoneFullscreenPlayback
-                playerUi.render(root,data,fullscreen=phoneFullscreenPlayback)
-                // 弹幕层覆盖视频区，但在控件之下；PhonePlayer 会把它的上沿压到标题栏下面。
-                // PlayerView 以索引 0 插入视频区最底层，所以先挂弹幕再挂视频也没问题。
-                val danmakuLayer=DanmakuView(this)
-                danmakuView=danmakuLayer
-                danmakuLayer.setBlockedFilter { text -> extras.blocks(text) }
-                danmakuLayer.applyPrefs(library.danmakuOpacity,library.danmakuFont,library.danmakuSpeed,library.danmakuRows)
-                playerUi.attachDanmaku(danmakuLayer)
-                playerUi.attachPlayerView(view)
-                // 屏幕最底部缓存状态条：三段对应下 1/2/3 集
-                cacheStripSegments=buildCacheStrip()
-                playerUi.attachCacheStrip(cacheStripHost())
-                refreshCacheStrip()
-                // 手机版不需要 TV 的 hud/controls/转圈，但仍需初始化引用避免 tick 空指针
-                hud=column().apply { visibility=View.GONE }
-                playbackTitle=text("",15f).apply { visibility=View.GONE }
-                playbackStatus=text("",13f).apply { visibility=View.GONE }
-                playbackText=text("",13f).apply { visibility=View.GONE }
-                controls=column().apply { visibility=View.GONE }
-                progressBar=PlaybackSeekBar(this).apply { max=1000; visibility=View.GONE }
-                recoverySpinner=ProgressBar(this,null,android.R.attr.progressBarStyle).apply { DrawableCompat.setTint(indeterminateDrawable,accent); visibility=View.GONE }
-                playerScreenOn=true; refreshScreenOn()
-            } else {
-            root.addView(view,FrameLayout.LayoutParams(-1,-1))
-            val danmakuLayer=DanmakuView(this)
-            danmakuView=danmakuLayer
-            danmakuLayer.setBlockedFilter { text -> extras.blocks(text) }
-            danmakuLayer.applyPrefs(library.danmakuOpacity,library.danmakuFont,library.danmakuSpeed,library.danmakuRows)
-            root.addView(danmakuLayer,FrameLayout.LayoutParams(-1,(resources.displayMetrics.heightPixels*.38f).toInt(),Gravity.TOP).apply { topMargin=dp(12) })
-            tvPauseButton=ImageButton(this).apply {
-                setImageResource(R.drawable.ic_pause)
-                scaleType=ImageView.ScaleType.FIT_CENTER
-                setPadding(dp(18),dp(18),dp(18),dp(18))
-                background=GradientDrawable().apply {
-                    shape=GradientDrawable.OVAL
-                    setColor(Color.argb(150,11,15,24))
-                    setStroke(dp(1),Color.argb(110,255,255,255))
-                }
-                contentDescription="已暂停，点击继续播放"
-                isFocusable=false; isFocusableInTouchMode=false
-                setOnClickListener { requestPlayback(true) }
-                visibility=View.GONE
-            }.also { root.addView(it,FrameLayout.LayoutParams(dp(80),dp(80),Gravity.CENTER)) }
-            // 参考 TV 播放器的底部渐变信息区，颜色独立于浏览页主题，保证画面上的文字清晰。
-            val chromeInset=dp(if(widthDp()<700) 20 else 36)
-            hud=column().apply {
-                setPadding(chromeInset,dp(14),chromeInset,dp(if(heightDp()<450) 10 else 14))
-                background=GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM,
-                    intArrayOf(Color.TRANSPARENT,Color.argb(220,11,15,24),Color.argb(250,11,15,24)))
-            }
-            playbackTitle=text("",if(widthDp()<700) 19f else 23f,Color.WHITE).apply {
-                maxLines=1; ellipsize=TextUtils.TruncateAt.END; setTypeface(null,Typeface.BOLD)
-            }
-            val titleRow=row().apply { gravity=Gravity.CENTER_VERTICAL }
-            titleRow.addView(playbackTitle,lp(0,-2).apply { weight=1f })
-            val exitPlay=text("✕ 退出",13f,Color.rgb(188,198,214)).apply {
-                isFocusable=false; isClickable=true
-                setPadding(dp(12),dp(6),dp(12),dp(6))
-                background=TvVisual.row(this@MainActivity,false)
-                setOnClickListener { returnToDetail() }
-                visibility=View.GONE
-            }
-            playerExit=exitPlay
-            titleRow.addView(exitPlay,lp(-2,-2))
-            // 系统时钟自动按分钟刷新，两个格式都指定 HH:mm，始终使用 24 小时制。
-            val clock=TextClock(this).apply {
-                format12Hour="HH:mm"; format24Hour="HH:mm"
-                textSize=if(widthDp()<700) 16f else 18f
-                setTextColor(Color.WHITE); includeFontPadding=false; setSingleLine(true)
-                gravity=Gravity.END or Gravity.CENTER_VERTICAL
-            }
-            titleRow.addView(clock,lp(-2,-2).apply { leftMargin=dp(16) })
-            // 剧名和当前集数独立放在顶部，底部仅保留播放进度与操作菜单。
-            tvPlaybackHeader=column().apply {
-                setPadding(chromeInset,dp(if(heightDp()<450) 12 else 16),chromeInset,dp(20))
-                background=GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM,
-                    intArrayOf(Color.argb(215,11,15,24),Color.argb(150,11,15,24),Color.TRANSPARENT))
-                addView(titleRow)
-                visibility=View.GONE
-            }.also { root.addView(it,FrameLayout.LayoutParams(-1,-2,Gravity.TOP)) }
-            val stateRow=row().apply { setPadding(0,dp(4),0,dp(3)) }
-            playbackText=text("",13f,Color.rgb(188,198,214)).apply { maxLines=2 }
-            stateRow.addView(playbackText,lp(0,-2).apply { weight=1f; rightMargin=dp(14) })
-            playbackStatus=text("",12f,Color.rgb(255,183,133)).apply { maxLines=1; ellipsize=TextUtils.TruncateAt.END }
-            stateRow.addView(playbackStatus,lp(-2,-2))
-            hud.addView(stateRow)
-            // 保留宽触摸命中区，轨道按参考 TV 样式使用细线与暖橙定位点。
-            progressBar=PlaybackSeekBar(this,trackColor=Color.argb(70,255,255,255),fillColor=TvStyle.accent,
-                thumbRadiusDp=4f,trackHeightDp=3f).apply { max=1000 }
-            bindPlaybackSeekBar(progressBar)
-            hud.addView(progressBar,lp(-1,dp(38)))
-            // 鼠标一动就显示退出按钮；遥控一按（见 dispatchKeyEvent）再收回去
-            TvPointer.onHover(root) { if(!mouseSeen) { mouseSeen=true; refreshPointerUi() } }
-            controls=column().apply { visibility=View.GONE }
-            hud.addView(controls,lp(-1,-2).apply { topMargin=dp(4) })
-            // 转圈单独挂在根布局正中央，不占底部 HUD 空间；播放失败自动重试时才可见。
-            recoverySpinner=ProgressBar(this,null,android.R.attr.progressBarStyle).apply { DrawableCompat.setTint(indeterminateDrawable,accent); visibility=View.GONE }
-            root.addView(recoverySpinner,FrameLayout.LayoutParams(dp(56),dp(56),Gravity.CENTER))
-            root.addView(ScrollView(this).apply { isVerticalScrollBarEnabled=false; addView(hud) },FrameLayout.LayoutParams(-1,-2,Gravity.BOTTOM))
-            // 屏幕最底部缓存状态条：三段对应下 1/2/3 集
-            cacheStripSegments=buildCacheStrip()
-            root.addView(cacheStripHost(),FrameLayout.LayoutParams(-1,-2,Gravity.BOTTOM))
-            refreshCacheStrip()
-            }
+            root.removeAllViews()
+            mountPlaybackLayout(data)
         }
         playbackTitle.text="${data.series.title}  ·  第 ${episodeIndex+1} 集"
         addressRequestedAt=android.os.SystemClock.elapsedRealtime()
@@ -4671,6 +4556,125 @@ class MainActivity: Activity() {
             main.post { if(!isDestroyed && foreground && screen=="player" && generation==ticket) preparePlaybackSession() }
         }
     }
+    /** 只创建播放界面，播放会话和媒体源由调用方管理。 */
+    private fun mountPlaybackLayout(data: Detail, existingDanmaku: DanmakuView?=null): PlayerView {
+        root.setBackgroundColor(Color.BLACK)
+        // 横竖屏共用竖屏已采用的 TextureView，视频输出不再随页面方向切换类型。
+        val view=(layoutInflater.inflate(R.layout.playback_player_view,root,false) as PlayerView).apply {
+            useController=false; resizeMode=frameResizeMode(); isFocusable=false
+            setKeepContentOnPlayerReset(true); setShutterBackgroundColor(Color.BLACK)
+            // 加载圈由页面按首帧与缓冲回调统一控制，沿用竖屏的加载流程。
+            setShowBuffering(PlayerView.SHOW_BUFFERING_NEVER)
+        }
+        playerView=view
+        val danmakuLayer=existingDanmaku ?: DanmakuView(this).apply {
+            setBlockedFilter { text -> extras.blocks(text) }
+            applyPrefs(library.danmakuOpacity,library.danmakuFont,library.danmakuSpeed,library.danmakuRows)
+        }
+        danmakuView=danmakuLayer
+        if(phonePlayerLayout()) {
+            // 手机播放页（竖屏或横屏全屏）：仿第三方参考实现，视频铺满整屏，控件浮在画面上
+            val playerUi=phonePlayerOrCreate
+            phonePlayerRenderedFullscreen=phoneFullscreenPlayback
+            playerUi.render(root,data,fullscreen=phoneFullscreenPlayback,waitForFirstFrame=!playbackFirstFrameRendered)
+            // 弹幕层覆盖视频区，但在控件之下；PhonePlayer 会把它的上沿压到标题栏下面。
+            // PlayerView 以索引 0 插入视频区最底层，所以先挂弹幕再挂视频也没问题。
+            playerUi.attachDanmaku(danmakuLayer)
+            playerUi.attachPlayerView(view)
+            // 屏幕最底部缓存状态条：三段对应下 1/2/3 集
+            cacheStripSegments=buildCacheStrip()
+            playerUi.attachCacheStrip(cacheStripHost())
+            refreshCacheStrip()
+            // 手机版不需要 TV 的 hud/controls/转圈，但仍需初始化引用避免 tick 空指针
+            hud=column().apply { visibility=View.GONE }
+            playbackTitle=text("",15f).apply { visibility=View.GONE }
+            playbackStatus=text("",13f).apply { visibility=View.GONE }
+            playbackText=text("",13f).apply { visibility=View.GONE }
+            controls=column().apply { visibility=View.GONE }
+            progressBar=PlaybackSeekBar(this).apply { max=1000; visibility=View.GONE }
+            recoverySpinner=ProgressBar(this,null,android.R.attr.progressBarStyle).apply { DrawableCompat.setTint(indeterminateDrawable,accent); visibility=View.GONE }
+        } else {
+            root.addView(view,FrameLayout.LayoutParams(-1,-1))
+            if(danmakuLayer.visibility==View.INVISIBLE) danmakuLayer.visibility=View.VISIBLE
+            root.addView(danmakuLayer,FrameLayout.LayoutParams(-1,(resources.displayMetrics.heightPixels*.38f).toInt(),Gravity.TOP).apply { topMargin=dp(12) })
+            tvPauseButton=ImageButton(this).apply {
+                setImageResource(R.drawable.ic_pause)
+                scaleType=ImageView.ScaleType.FIT_CENTER
+                setPadding(dp(18),dp(18),dp(18),dp(18))
+                background=GradientDrawable().apply {
+                    shape=GradientDrawable.OVAL
+                    setColor(Color.argb(150,11,15,24))
+                    setStroke(dp(1),Color.argb(110,255,255,255))
+                }
+                contentDescription="已暂停，点击继续播放"
+                isFocusable=false; isFocusableInTouchMode=false
+                setOnClickListener { requestPlayback(true) }
+                visibility=View.GONE
+            }.also { root.addView(it,FrameLayout.LayoutParams(dp(80),dp(80),Gravity.CENTER)) }
+            // 参考 TV 播放器的底部渐变信息区，颜色独立于浏览页主题，保证画面上的文字清晰。
+            val chromeInset=dp(if(widthDp()<700) 20 else 36)
+            hud=column().apply {
+                setPadding(chromeInset,dp(14),chromeInset,dp(if(heightDp()<450) 10 else 14))
+                background=GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM,
+                    intArrayOf(Color.TRANSPARENT,Color.argb(220,11,15,24),Color.argb(250,11,15,24)))
+            }
+            playbackTitle=text("",if(widthDp()<700) 19f else 23f,Color.WHITE).apply {
+                maxLines=1; ellipsize=TextUtils.TruncateAt.END; setTypeface(null,Typeface.BOLD)
+            }
+            val titleRow=row().apply { gravity=Gravity.CENTER_VERTICAL }
+            titleRow.addView(playbackTitle,lp(0,-2).apply { weight=1f })
+            val exitPlay=text("✕ 退出",13f,Color.rgb(188,198,214)).apply {
+                isFocusable=false; isClickable=true
+                setPadding(dp(12),dp(6),dp(12),dp(6))
+                background=TvVisual.row(this@MainActivity,false)
+                setOnClickListener { returnToDetail() }
+                visibility=View.GONE
+            }
+            playerExit=exitPlay
+            titleRow.addView(exitPlay,lp(-2,-2))
+            // 系统时钟自动按分钟刷新，两个格式都指定 HH:mm，始终使用 24 小时制。
+            val clock=TextClock(this).apply {
+                format12Hour="HH:mm"; format24Hour="HH:mm"
+                textSize=if(widthDp()<700) 16f else 18f
+                setTextColor(Color.WHITE); includeFontPadding=false; setSingleLine(true)
+                gravity=Gravity.END or Gravity.CENTER_VERTICAL
+            }
+            titleRow.addView(clock,lp(-2,-2).apply { leftMargin=dp(16) })
+            // 剧名和当前集数独立放在顶部，底部仅保留播放进度与操作菜单。
+            tvPlaybackHeader=column().apply {
+                setPadding(chromeInset,dp(if(heightDp()<450) 12 else 16),chromeInset,dp(20))
+                background=GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM,
+                    intArrayOf(Color.argb(215,11,15,24),Color.argb(150,11,15,24),Color.TRANSPARENT))
+                addView(titleRow)
+                visibility=View.GONE
+            }.also { root.addView(it,FrameLayout.LayoutParams(-1,-2,Gravity.TOP)) }
+            val stateRow=row().apply { setPadding(0,dp(4),0,dp(3)) }
+            playbackText=text("",13f,Color.rgb(188,198,214)).apply { maxLines=2 }
+            stateRow.addView(playbackText,lp(0,-2).apply { weight=1f; rightMargin=dp(14) })
+            playbackStatus=text("",12f,Color.rgb(255,183,133)).apply { maxLines=1; ellipsize=TextUtils.TruncateAt.END }
+            stateRow.addView(playbackStatus,lp(-2,-2))
+            hud.addView(stateRow)
+            // 保留宽触摸命中区，轨道按参考 TV 样式使用细线与暖橙定位点。
+            progressBar=PlaybackSeekBar(this,trackColor=Color.argb(70,255,255,255),fillColor=TvStyle.accent,
+                thumbRadiusDp=4f,trackHeightDp=3f).apply { max=1000 }
+            bindPlaybackSeekBar(progressBar)
+            hud.addView(progressBar,lp(-1,dp(38)))
+            // 鼠标一动就显示退出按钮；遥控一按（见 dispatchKeyEvent）再收回去
+            TvPointer.onHover(root) { if(!mouseSeen) { mouseSeen=true; refreshPointerUi() } }
+            controls=column().apply { visibility=View.GONE }
+            hud.addView(controls,lp(-1,-2).apply { topMargin=dp(4) })
+            // 转圈单独挂在根布局正中央，不占底部 HUD 空间；播放失败自动重试时才可见。
+            recoverySpinner=ProgressBar(this,null,android.R.attr.progressBarStyle).apply { DrawableCompat.setTint(indeterminateDrawable,accent); visibility=View.GONE }
+            root.addView(recoverySpinner,FrameLayout.LayoutParams(dp(56),dp(56),Gravity.CENTER))
+            root.addView(ScrollView(this).apply { isVerticalScrollBarEnabled=false; addView(hud) },FrameLayout.LayoutParams(-1,-2,Gravity.BOTTOM))
+            // 屏幕最底部缓存状态条：三段对应下 1/2/3 集
+            cacheStripSegments=buildCacheStrip()
+            root.addView(cacheStripHost(),FrameLayout.LayoutParams(-1,-2,Gravity.BOTTOM))
+            refreshCacheStrip()
+        }
+        return view
+    }
+
     /** 暂停标记独立于底部 HUD，遥控焦点继续留给原有按键与操作菜单。 */
     private fun refreshTvPauseButton() {
         val button=tvPauseButton ?: return
@@ -6463,7 +6467,6 @@ class MainActivity: Activity() {
         playbackSession?.release(); playbackSession=null; player=null; playbackReady=false; playbackFirstFrameRendered=false; tvPlaybackStatus?.visibility=View.GONE; tvPlaybackStatus=null; sleepButton=null; tvPlaybackMenu=null
         playerVideo=null; switchingVideos.clear(); protectPlaybackVideos()
         // 手机播放面板的控件引用随页面一起作废，避免 tick 写到已移除的视图上
-        // （旋转重建时由调用方先 takeFullscreenState，release 不会再抢方向）
         phonePlayer?.release()
         // 外壳已拆：它不再是横屏皮肤了。全屏会话标记本身不在这里清——
         // 「从全屏播放进设置页再回来」要先按全屏标记重挂，标记由 exitFullscreenPhone /
@@ -7723,7 +7726,7 @@ class MainActivity: Activity() {
     /** 长按倍速只改当前会话，不写回全局/本剧设置；松手或解锁时恢复这里读到的值。 */
     fun phonePlaybackSpeed(): Float = player?.playbackParameters?.speed ?: effectiveSpeed()
     fun setPhonePlaybackSpeed(speed: Float) {
-        if(screen=="player" && phonePlayerLayout()) player?.setPlaybackSpeed(speed)
+        if(screen=="player" && phonePlayer!=null) player?.setPlaybackSpeed(speed)
     }
     fun skipEpisodePhone(direction: Int): Boolean = skipEpisode(direction).also { if(!it) PhoneUi.toast(this,"没有更多集数") }
     fun showPhoneEpisodePicker() { if(detail!=null) showEpisodePanel(pickerAnchor) }
@@ -7846,14 +7849,11 @@ class MainActivity: Activity() {
      * 退出手机全屏：转回竖屏并恢复常规系统栏，皮肤也回到竖屏那套。
      *
      * [rebuild] 为 false 时只恢复系统栏、不重挂播放页——离开播放页（release）
-     * 时用，否则会在刚拆掉的页面上又拉一次 playEpisode。
-     * 方向则只有在 [restoreOrientation] 为 true 时才交还：旋转重建同样会走 release，
-     * 那次绝不能把「全屏会话」的方向改回竖屏。
+     * 时用。只有 [restoreOrientation] 为 true 时才交还方向并结束全屏会话。
      */
     fun exitFullscreenPhone(rebuild: Boolean = true, restoreOrientation: Boolean = true) {
         val wasFullscreenSkin=phoneFullscreenPlayback
-        // 只有真正的「退出全屏 / 离开播放页」才结束会话；旋转重建（restoreOrientation=false）
-        // 必须保留会话标记，否则横屏外壳刚挂上就会被判定成非全屏
+        // 销毁控件时只收尾系统栏，由真正退出全屏的入口清除会话标记。
         if(restoreOrientation) phoneFullscreenPlayback=false
         if(restoreOrientation) {
             val mode=PhoneUi.orientationMode(this)
@@ -7864,7 +7864,9 @@ class MainActivity: Activity() {
                 requestedOrientation = android.content.pm.ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
                 // 正在退出 App 时不要再排这个回调：窗口都拆了，交还方向也没有意义
                 if(!isFinishing && !isDestroyed) main.postDelayed({
-                    if(!isFinishing && !isDestroyed) requestedOrientation = android.content.pm.ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+                    if(!isFinishing && !isDestroyed && !phoneFullscreenPlayback && PhoneUi.orientationMode(this)==OrientationMode.AUTO) {
+                        requestedOrientation=android.content.pm.ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+                    }
                 }, ORIENTATION_RESTORE_DELAY_MS)
             } else {
                 // 强制横屏 / 强制竖屏：直接按偏好锁死
@@ -7876,9 +7878,19 @@ class MainActivity: Activity() {
         }
         WindowCompat.getInsetsController(window,window.decorView).show(WindowInsetsCompat.Type.systemBars())
         phoneStatusBarFollowTheme()
-        // 只要这次真的结束了全屏会话，就必须用竖屏皮肤重挂：设备本来就竖着时不会触发
-        // 方向回调，光清标记会让界面一直停在横屏皮肤上
-        if(rebuild && wasFullscreenSkin && screen=="player") rebuildPhonePlayerForLayout()
+        if(rebuild && wasFullscreenSkin && screen=="player") {
+            if(phoneLayout() || PhoneUi.orientationMode(this)==OrientationMode.LANDSCAPE) {
+                rebuildPhonePlayerForLayout()
+            } else {
+                // 等竖屏回调直接换到手机界面，避免中间先挂一次电视界面。
+                // 系统忽略方向请求时，再按实际方向刷新旧的全屏界面。
+                val previousUi=phonePlayer
+                main.postDelayed({
+                    if(!isFinishing && !isDestroyed && screen=="player" &&
+                        !phoneFullscreenPlayback && phonePlayer===previousUi) rebuildPhonePlayerForLayout()
+                },ORIENTATION_RESTORE_DELAY_MS)
+            }
+        }
     }
 
     /** PhonePlayer 内部状态变化后立即刷新一帧。 */
@@ -7893,9 +7905,58 @@ class MainActivity: Activity() {
      */
     fun rebuildPhonePlayerForLayout() {
         if(screen!="player") return
-        val position=currentPosition(); val autoplay=player?.playWhenReady==true && !pausedForLifecycle
-        phonePlayer=null; playerView=null
-        playEpisode(episodeIndex,position,autoplay)
+        val data=detail ?: return
+        val oldView=playerView ?: return
+        // 全屏按钮可能已经换好手机皮肤，随后的方向回调只需让现有布局重新测量。
+        if(phonePlayerLayout() && phonePlayer!=null && phonePlayerRenderedFullscreen==phoneFullscreenPlayback) return
+
+        tvTools.close()
+        episodePanel?.dismiss(); episodePanel=null
+        phoneEpisodeSheet?.dismiss(); phoneEpisodeSheet=null
+        speedDialog?.dismiss(); speedDialog=null
+        stopFastForward(refreshUi=false)
+        cancelSeekPreview()
+        main.removeCallbacks(hideHud)
+        val statusText=playbackText.text
+        val showRecoverySpinner=playError && recoverySpinner?.visibility==View.VISIBLE
+        val oldRecoveryControls=controls.takeIf { playError && it.visibility==View.VISIBLE }
+        phonePlayer?.takeFullscreenState()
+        phonePlayer?.release(); phonePlayer=null
+        phonePlayerRenderedFullscreen=false
+        tvPauseButton=null; tvPlaybackHeader=null; playerExit=null
+        tvPlaybackStatus=null; sleepButton=null; tvPlaybackMenu=null
+
+        val oldChildren=List(root.childCount) { root.getChildAt(it) }
+        val layer=danmakuView
+        (layer?.parent as? ViewGroup)?.removeView(layer)
+        val newView=mountPlaybackLayout(data,layer)
+        // 先挂新输出再解绑旧输出。这里保持同一个播放器、媒体源及正在进行的取流请求。
+        player?.let { PlayerView.switchTargetView(it,oldView,newView) }
+        oldChildren.forEach(root::removeView)
+        player?.let { updatePhoneVideoPosition(it.videoSize) }
+        playbackTitle.text="${data.series.title}  ·  第 ${episodeIndex+1} 集"
+        playbackText.text=statusText
+        applyPhoneSystemBars()
+
+        if(playError) {
+            oldRecoveryControls?.let { previous ->
+                while(previous.childCount>0) {
+                    val action=previous.getChildAt(0)
+                    previous.removeViewAt(0)
+                    controls.addView(action)
+                }
+                controls.visibility=View.VISIBLE
+            }
+            progressBar.visibility=View.GONE
+            hud.visibility=if(phonePlayerLayout()) View.GONE else View.VISIBLE
+            tvPlaybackHeader?.visibility=View.VISIBLE
+            if(!phonePlayerLayout() && oldRecoveryControls!=null) controls.requestFocus()
+            recoverySpinner?.visibility=if(showRecoverySpinner) View.VISIBLE else View.GONE
+        } else {
+            hidePlaybackOverlay()
+            refreshTvPlaybackLoading()
+        }
+        refreshPhonePlayerNow()
     }
     /**
      * PhonePlayer 切换全屏后的收尾：全屏状态变了、界面可能刚换了皮肤，
@@ -7988,7 +8049,7 @@ class MainActivity: Activity() {
         // 会按旧的全屏状态收尾；标记留在 true 会让下一次返回误判
         phoneSettingsFromPlayer=false; phoneSettingsFullscreen=false
         if(fromPlayer && detail!=null) {
-            // 与横竖屏重建同一条路：先拆掉旧外壳，再按记录的进度重新挂载，播放不断流
+            // 设置页已经移除了播放界面，按保存的进度重新进入播放页。
             phonePlayer=null; playerView=null
             screen="player"
             // 设置页是全屏横屏时进来的，回播放页仍是全屏皮肤，标记要先于方向设置复位
@@ -8421,7 +8482,6 @@ class MainActivity: Activity() {
         applyPhoneSystemBars()
         if(!library.isLoaded) return
         // 手机竖屏 ⇄ 横屏（TV 版界面）切换：manifest 不再锁死方向，两侧各按当前方向重建；
-        // 播放中的重建沿用原有「按进度重挂」逻辑（手机/电视播放内核一致，只是皮肤不同）。
         // 播放页全屏会话期间横屏仍是手机横屏皮肤（见 phonePlayerLayout），不是电视界面。
         // 离开竖屏时 phoneTab 会残留 detail/player，横屏若跟着它走会画出空目录页，先复位；
         // 全屏会话例外，它随时可能转回竖屏继续走手机页面。
@@ -8430,9 +8490,7 @@ class MainActivity: Activity() {
             // 手机设置页跟着方向重建：竖屏保持手机设置页；转到横屏时如果是从播放页进来的，
             // 要回到播放画面（全屏皮肤），否则落回电视版设置页签
             "settings" -> if(phoneLayout() || phoneFullscreenPlayback) phoneSettings.render(root) else closePhoneSettings()
-            // 旋转会让播放页外壳尺寸彻底改变，必须重建 UI；
-            // playerView 置空让 playEpisode 走 !reuse 分支重新挂载，播放本身不断流。
-            // 皮肤由 phonePlayerLayout() 决定：全屏会话留在手机横屏皮肤，否则按启动方向。
+            // 全屏会话留在手机横屏皮肤，否则按当前方向选择手机或电视界面。
             "player" -> {
                 // 全屏会话还没结束就真的转回竖屏（例如设备姿态被系统改回）：会话结束，
                 // 用竖屏皮肤重建；强制横屏偏好下没有手机全屏皮肤，也在这里收掉标记。
@@ -8441,9 +8499,7 @@ class MainActivity: Activity() {
                         !PhoneUi.shouldUsePhoneFullscreen(this))) {
                     phoneFullscreenPlayback=false
                 }
-                val position=currentPosition(); val autoplay=player?.playWhenReady==true && !pausedForLifecycle
-                phonePlayer=null; playerView=null
-                playEpisode(episodeIndex,position,autoplay)
+                rebuildPhonePlayerForLayout()
             }
             // 详情页要按新方向重建成对应的皮肤；这里必须先判断方向，不能沿用旧的 phoneTab
             "detail" -> when {

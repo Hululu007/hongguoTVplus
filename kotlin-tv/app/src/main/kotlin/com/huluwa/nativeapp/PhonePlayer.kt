@@ -132,7 +132,7 @@ class PhonePlayer(
     // ---------------- 对外入口 ----------------
 
     /** 构建播放页外壳；PlayerView 与弹幕层随后由 MainActivity 放进 [videoHost]。 */
-    fun render(root: FrameLayout, data: Detail, fullscreen: Boolean = false) {
+    fun render(root: FrameLayout, data: Detail, fullscreen: Boolean, waitForFirstFrame: Boolean) {
         clearRefs()
         resetSpeedBoost(restore = true)
         currentTitle = data.series.title
@@ -237,7 +237,7 @@ class PhonePlayer(
             }
         }
 
-        updateEpisode(data)
+        updateEpisode(data, waitForFirstFrame)
         applyFullscreenUi()
     }
 
@@ -424,7 +424,9 @@ class PhonePlayer(
         view.tag = TAG_DANMAKU
         videoHost?.addView(view, if (playerView == null) 0 else 1, FrameLayout.LayoutParams(-1, -1).apply { topMargin = danmakuTopMargin() })
         // 横屏全屏只在沉浸（控件隐藏）时显示弹幕
-        if (fullscreen) view.visibility = if (uiHidden) View.VISIBLE else View.INVISIBLE
+        if (view.visibility != View.GONE) {
+            view.visibility = if (fullscreen && !uiHidden) View.INVISIBLE else View.VISIBLE
+        }
     }
 
     /** 弹幕层上边距（px）：横屏贴着标题栏顶部，竖屏让出标题栏整行。 */
@@ -1164,8 +1166,7 @@ class PhonePlayer(
 
     /**
      * 全屏：锁成横屏并换成横屏全屏皮肤（见 [PhoneUi.shouldUsePhoneFullscreen]）。
-     * 旋转由 Activity 自己做（manifest configChanges=orientation），新外壳在
-     * onConfigurationChanged 里按全屏标记重建，所以这里只改方向、不重建 UI。
+     * 同步更新皮肤，方向回调到达后沿用这套控件重新测量。
      */
     fun enterFullscreenFromButton() {
         if (fullscreen || activity.currentPhonePlayer !== this) return
@@ -1173,17 +1174,14 @@ class PhonePlayer(
         activity.enterFullscreenPhone()
         applyFullscreenUi()
         activity.applyPhoneFullscreen(true)
-        // 设备本来就是横的（比如刚横过来）时不会触发方向回调：
-        // 外壳仍是竖屏那套，这里补一次按全屏标记重挂，避免「点了没反应」
+        // 设备本来就是横着的，或系统忽略方向请求时，可能没有方向回调。
         if (!activity.phonePlayerIsFullscreenSkin()) activity.rebuildPhonePlayerForLayout()
     }
 
     /**
      * 退出全屏：转回竖屏并回到竖屏皮肤（第三方参考实现的退出逻辑 → fullscreen = false）。
      *
-     * `exitFullscreenPhone()` 可能直接重挂外壳（设备本来就竖着；或已横屏时锁回竖屏后
-     * 主动重建），那一刻本实例的控件已被 clearRefs 清空，所以刷新动作都放在它之前；
-     * 每次进这里也先确认自己仍是当前实例，避免对已被替换的外壳做操作。
+     * `exitFullscreenPhone()` 可能直接替换本实例的控件，所以先刷新退出状态。
      */
     fun exitFullscreenSkin() {
         if (!fullscreen || activity.currentPhonePlayer !== this) return
