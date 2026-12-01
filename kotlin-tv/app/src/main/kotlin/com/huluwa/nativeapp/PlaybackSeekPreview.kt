@@ -26,7 +26,12 @@ import kotlin.math.roundToInt
 /** 只给当前定位目标显示画面。抽帧占用独立线程，时间提示始终在主线程立即更新。 */
 @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
 internal class PlaybackSeekPreview(private val root: FrameLayout, private val main: Handler) {
-    private data class Target(val position: Long, val disk: EpisodeDiskCache?, val allowNetwork: Boolean)
+    private data class Target(
+        val position: Long,
+        val disk: EpisodeDiskCache?,
+        val allowServer: Boolean,
+        val allowNetwork: Boolean,
+    )
     private val worker = Executors.newSingleThreadExecutor()
     private val frames = LruCache<Long, Bitmap>(12)
     private var video: RemoteVideo? = null
@@ -41,6 +46,8 @@ internal class PlaybackSeekPreview(private val root: FrameLayout, private val ma
     private var shownFrame: Bitmap? = null
     private val extract = Runnable { scheduled = false; extractLatest() }
     private val context = root.context
+    private val remoteThumbnail = RemoteSeekThumbnail(context.cacheDir)
+    private var lastFailureLoggedAt = -5_000L
     private fun dp(value: Int) = (value * root.resources.displayMetrics.density).roundToInt()
     private val image = ImageView(context).apply { scaleType = ImageView.ScaleType.FIT_CENTER; visibility = View.GONE }
     private val label = TextView(context).apply {
@@ -59,13 +66,15 @@ internal class PlaybackSeekPreview(private val root: FrameLayout, private val ma
     private val anchorLocation = IntArray(2)
     private val rootLocation = IntArray(2)
 
-    fun show(anchor: View, ratio: Float, position: Long, text: String, source: RemoteVideo?, disk: EpisodeDiskCache?, allowNetwork: Boolean) {
+    fun show(anchor: View, ratio: Float, position: Long, text: String, source: RemoteVideo?,
+             disk: EpisodeDiskCache?, allowServer: Boolean, allowNetwork: Boolean) {
         if (closed) return
         if (video !== source) reset()
         video = source
         this.anchor = anchor
         anchorRatio = ratio
-        target = Target(position / 1_000L * 1_000L, disk, allowNetwork)
+        val interval = if (source?.isLocal == true) 1_000L else 2_000L
+        target = Target(position / interval * interval, disk, allowServer, allowNetwork)
         if (label.text != text) label.text = text
         if (card.parent !== root) root.addView(card, FrameLayout.LayoutParams(-2, -2, Gravity.TOP or Gravity.LEFT))
         displayFrame(target?.let { frames.get(it.position) })
@@ -104,18 +113,29 @@ internal class PlaybackSeekPreview(private val root: FrameLayout, private val ma
         val source = video ?: return
         val next = target ?: return
         if (closed || next == attempted || frames.get(next.position) != null) return
-        val scope = RequestScope(timeoutMillis = 1_500L)
+        val scope = RequestScope(timeoutMillis = 5_500L)
         active = scope
-        networkActive = next.allowNetwork && !source.isLocal
+        networkActive = (next.allowServer || next.allowNetwork) && !source.isLocal
         attempted = next
         worker.execute {
-            val frame = runCatching { extractFrame(source, next, scope) }.getOrNull()
+            val result = runCatching { extractFrame(source, next, scope) }
+            val frame = result.getOrNull()
             main.post {
                 active = null
                 networkActive = false
-                if (!scope.isCancelled && !closed && video === source && frame != null) {
-                    frames.put(next.position, frame)
-                    if (target?.position == next.position) displayFrame(frame)
+                if (!scope.isCancelled && !closed && video === source) {
+                    if (frame != null) {
+                        frames.put(next.position, frame)
+                        if (target?.position == next.position) displayFrame(frame)
+                    } else {
+                        val now = android.os.SystemClock.elapsedRealtime()
+                        if (now - lastFailureLoggedAt >= 5_000L) {
+                            lastFailureLoggedAt = now
+                            val kind = if (source.isLocal) "离线" else "在线"
+                            val reason = result.exceptionOrNull()?.javaClass?.simpleName ?: "无可用视频帧"
+                            RuntimeLog.add("$kind 缩略图 ${next.position}ms · $reason")
+                        }
+                    }
                 }
                 schedule()
             }
@@ -123,6 +143,14 @@ internal class PlaybackSeekPreview(private val root: FrameLayout, private val ma
     }
 
     private fun extractFrame(source: RemoteVideo, target: Target, scope: RequestScope): Bitmap? {
+        val timeUs = target.position * 1_000L
+        if (Build.VERSION.SDK_INT >= 23 && !source.isLocal && target.allowServer && remoteThumbnail.available()) {
+            val remote = runCatching {
+                PreviewDataSource(source, target, scope).use { media -> remoteThumbnail.frame(timeUs, scope, media) }
+            }.getOrNull()
+            if (remote != null) return remote
+            scope.ensureActive()
+        }
         val retriever = MediaMetadataRetriever()
         try {
             val file = source.localFile
@@ -131,9 +159,10 @@ internal class PlaybackSeekPreview(private val root: FrameLayout, private val ma
                 Build.VERSION.SDK_INT >= 23 -> retriever.setDataSource(PreviewDataSource(source, target, scope))
                 else -> return null
             }
-            val timeUs = target.position * 1_000L
             val option = MediaMetadataRetriever.OPTION_CLOSEST_SYNC
-            if (Build.VERSION.SDK_INT >= 27) return retriever.getScaledFrameAtTime(timeUs, option, 256, 192)
+            if (Build.VERSION.SDK_INT >= 27) {
+                runCatching { retriever.getScaledFrameAtTime(timeUs, option, 256, 192) }.getOrNull()?.let { return it }
+            }
             val frame = retriever.getFrameAtTime(timeUs, option) ?: return null
             val ratio = minOf(1f, 256f / frame.width, 192f / frame.height)
             if (ratio == 1f) return frame
@@ -146,7 +175,7 @@ internal class PlaybackSeekPreview(private val root: FrameLayout, private val ma
 
     /** 网络缓冲开始时取消正在读取的在线预览，下一次仍可尝试从缓存出图。 */
     fun pauseNetwork() {
-        target = target?.copy(allowNetwork = false)
+        target = target?.copy(allowServer = false, allowNetwork = false)
         if (networkActive) active?.cancel()
     }
 
@@ -175,7 +204,7 @@ internal class PlaybackSeekPreview(private val root: FrameLayout, private val ma
         private val size = video.total
         private val uri = Uri.parse("hongguotv://preview")
         private val source = VideoDataSource(video, disk = { target.disk },
-            readVideo = video.previewReader(if (target.allowNetwork) 2 * 1024 * 1024 else 0))
+            readVideo = video.previewReader(if (target.allowNetwork) 4 * 1024 * 1024 else 0))
         private var offset = -1L
 
         override fun getSize() = size

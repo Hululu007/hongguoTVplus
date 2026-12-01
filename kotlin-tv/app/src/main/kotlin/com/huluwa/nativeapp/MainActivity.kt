@@ -5360,10 +5360,10 @@ class MainActivity: Activity() {
         val time="${formatTime(target)} / ${formatTime(p.duration)}"
         if (!phonePlayerLayout()) playbackText.text="定位到 $time"
         val bufferedMs=p.bufferedPosition-p.currentPosition
-        val allowNetwork=p.playbackState==Player.STATE_READY && prefetchMemoryReady() &&
-            (!p.playWhenReady || p.bufferedPercentage==100 || bufferedMs>=5_000L*p.playbackParameters.speed)
+        val allowServer=video?.isLocal==false && p.playbackState==Player.STATE_READY && prefetchMemoryReady()
+        val allowNetwork=allowServer && (!p.playWhenReady || p.bufferedPercentage==100 || bufferedMs>=2_500L*p.playbackParameters.speed)
         val preview=seekPreview ?: PlaybackSeekPreview(root,main).also { seekPreview=it }
-        preview.show(bar,(target.toDouble()/p.duration).toFloat(),target,time,video,episodeDiskCache,allowNetwork)
+        preview.show(bar,(target.toDouble()/p.duration).toFloat(),target,time,video,episodeDiskCache,allowServer,allowNetwork)
     }
 
     private fun cancelSeekPreview() {
