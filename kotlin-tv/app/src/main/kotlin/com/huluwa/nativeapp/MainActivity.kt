@@ -8582,14 +8582,19 @@ class MainActivity: Activity() {
         requestedAutoplay=false; pausedForLifecycle=true
         p.pause()
         // 手机播放面板的控件不随 onStop 销毁，直接刷新一遍；电视版重画 HUD。
-        if(phonePlayerLayout()) phonePlayer?.refresh(
-            playing=false,
-            position=p.currentPosition,
-            duration=p.duration.coerceAtLeast(0),
-            bufferingNow=p.playbackState==Player.STATE_BUFFERING || !playbackReady,
-            error=null,
-            speed=com.hongguotv.core.PlaybackSpeed.label(p.playbackParameters.speed))
-        else showHud()
+        if(phonePlayerLayout()) {
+            val duration=p.duration.coerceAtLeast(0)
+            phonePlayer?.refresh(
+                playRequested=false,
+                position=p.currentPosition,
+                duration=duration,
+                bufferedProgress=seekBarProgress(p.bufferedPosition,duration),
+                seekable=seekablePlayer()!=null,
+                seeking=seekInProgress,
+                bufferingNow=p.playbackState==Player.STATE_BUFFERING || !playbackReady,
+                error=null,
+                speed=com.hongguotv.core.PlaybackSpeed.label(p.playbackParameters.speed))
+        } else showHud()
         syncMediaSession()
         return true
     }
