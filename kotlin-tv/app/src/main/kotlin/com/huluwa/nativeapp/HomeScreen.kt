@@ -16,6 +16,7 @@ import android.view.View
 import android.view.ViewGroup
 import android.widget.*
 import com.hongguotv.core.Series
+import kotlin.math.roundToInt
 
 /** Fixed text slots keep D-pad movement from resizing the content below the preview. */
 class SeriesPreview(context: Context): LinearLayout(context) {
@@ -95,6 +96,7 @@ class HomeScreen(
     var onFeedPrefetch: (() -> Unit)?=null
     private var feedMode = "hot"
     private var previewView: View?=null
+    private var landscapePreviewAspectRatio: Float? = null
     private var previewSeriesId=""
     private var previewVisible=false
     private var previewPlaying=false
@@ -104,7 +106,6 @@ class HomeScreen(
     private val selectorLine=LinearLayout(context).apply { gravity=Gravity.CENTER_VERTICAL }
     private val selectors=HorizontalScrollView(context).apply { isHorizontalScrollBarEnabled=false; addView(selectorLine) }
     private val feedTabs=mutableListOf<TextView>()
-    private val carousel=FrameLayout(context).apply { clipChildren=false; clipToPadding=false }
     private val heroBorder=TvCardBorder(context,16)
     private val hero=object: LinearLayout(context) {
         override fun verifyDrawable(who: Drawable): Boolean = who===heroBorder || super.verifyDrawable(who)
@@ -122,6 +123,25 @@ class HomeScreen(
         background=TvVisual.panel(context); clipToOutline=true
         if(Build.VERSION.SDK_INT>=23) foreground=heroBorder else heroBorder.callback=this
     }
+    private val carousel = object : FrameLayout(context) {
+        override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+            val params = hero.layoutParams as FrameLayout.LayoutParams
+            val aspectRatio = landscapePreviewAspectRatio
+            if (aspectRatio != null && MeasureSpec.getMode(widthMeasureSpec) == MeasureSpec.EXACTLY &&
+                MeasureSpec.getMode(heightMeasureSpec) == MeasureSpec.EXACTLY) {
+                // 在原有轮播空间内取能完整容纳横屏画面的最大尺寸。
+                val availableWidth = (MeasureSpec.getSize(widthMeasureSpec) - params.leftMargin - params.rightMargin).coerceAtLeast(0)
+                val availableHeight = (MeasureSpec.getSize(heightMeasureSpec) - params.topMargin - params.bottomMargin).coerceAtLeast(0)
+                val width = minOf(availableWidth.toFloat(), availableHeight * aspectRatio)
+                params.width = width.roundToInt()
+                params.height = (width / aspectRatio).roundToInt()
+            } else {
+                params.width = ViewGroup.LayoutParams.MATCH_PARENT
+                params.height = ViewGroup.LayoutParams.MATCH_PARENT
+            }
+            super.onMeasure(widthMeasureSpec, heightMeasureSpec)
+        }
+    }.apply { clipChildren=false; clipToPadding=false }
     private val stage=FrameLayout(context).apply {
         id=View.generateViewId(); isFocusable=true; isFocusableInTouchMode=true; isClickable=true
         // 不再自带 panel 背景：卡片外形、描边与圆角裁剪统一交给外层 hero，避免两层圆角错位露缝
@@ -220,7 +240,7 @@ class HomeScreen(
         manage.nextFocusLeftId=play.id; manage.nextFocusRightId=resume.id
         resume.nextFocusLeftId=manage.id; resume.nextFocusRightId=resume.id
         stage.addView(actionLine,FrameLayout.LayoutParams(-1,-2,Gravity.BOTTOM))
-        carousel.addView(hero,FrameLayout.LayoutParams(-1,-1).apply {
+        carousel.addView(hero,FrameLayout.LayoutParams(-1,-1,Gravity.CENTER).apply {
             leftMargin=dp(76); rightMargin=dp(76); topMargin=dp(4); bottomMargin=dp(4)
         })
         addView(carousel,LayoutParams(-1,0,1f))
@@ -302,6 +322,12 @@ class HomeScreen(
         (view as? ViewGroup)?.descendantFocusability=FOCUS_BLOCK_DESCENDANTS
         view.visibility=VISIBLE
         stage.addView(view,stage.indexOfChild(poster),FrameLayout.LayoutParams(-1,-1))
+    }
+
+    internal fun setPreviewAspectRatio(aspectRatio: Float?) {
+        if (landscapePreviewAspectRatio == aspectRatio) return
+        landscapePreviewAspectRatio = aspectRatio
+        carousel.requestLayout()
     }
 
     /** MainActivity installs the callbacks after constructing the page, then selects its first work. */

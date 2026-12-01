@@ -40,6 +40,7 @@ internal class TvHomePlayback(
     private val progress: (String) -> WatchProgress?,
     private val save: (WatchProgress) -> Unit,
     private val status: (State) -> Unit,
+    private val onPreviewAspectRatio: (Float?) -> Unit,
     private val screenOn: (Boolean) -> Unit,
     /** 换剧预取候选：当前焦点之后的（剧、首集提示、集数），由首页 feed 提供。 */
     private val upcoming: () -> List<Triple<Series,String?,Int>> = { emptyList() },
@@ -68,8 +69,6 @@ internal class TvHomePlayback(
     private var pendingStart: Runnable? = null
     private var pendingEpisode: Pair<Int, Long>? = null
     private var currentState: State? = null
-    /** 当前首页试看是否为横屏；未收到新视频尺寸前先按完整画面显示。 */
-    private var landscapeVideo = false
     /** 换剧预取池：prepare 完成的下一部剧（流 + 详情），按右命中即零网络切换。 */
     private class Prepared(val remote: RemoteVideo, val data: Detail, val episodeId: String) {
         var mediaItem: MediaItem? = null
@@ -115,6 +114,7 @@ internal class TvHomePlayback(
         setKeepContentOnPlayerReset(true)
         setShutterBackgroundColor(Color.BLACK)
         setShowBuffering(PlayerView.SHOW_BUFFERING_NEVER)
+        resizeMode = AspectRatioFrameLayout.RESIZE_MODE_FIT
     }
     val view: View get() = surface
     private val checkpointTick = object : Runnable {
@@ -545,11 +545,9 @@ internal class TvHomePlayback(
         video = remote; firstFrame = false; failed = false; ended = false
         frameFrom = if (preloaded != null) "pool" else "load"
         coverOff = false
-        landscapeVideo = false
+        onPreviewAspectRatio(null)
         val p = player ?: createPlayer().also { player = it; surface.player = it }
         surface.setKeepContentOnPlayerReset(true)
-        // 视频尺寸到达前保持完整画面；随后横屏铺满，竖屏与方形保持原始比例。
-        surface.resizeMode = AspectRatioFrameLayout.RESIZE_MODE_FIT
         p.setPlaybackSpeed(speed())
         val item = preloaded?.mediaItem ?: MediaItem.Builder().setMediaId(episodeId)
             .setUri("hongguotv://home/$episodeId").setMimeType(MimeTypes.VIDEO_MP4).build()
@@ -625,17 +623,12 @@ internal class TvHomePlayback(
             addListener(object : Player.Listener {
                 private fun owns() = !closed && video != null && currentMediaItem?.mediaId == episodeId
                 override fun onVideoSizeChanged(videoSize: VideoSize) {
-                    if (!owns()) return
-                    // 首页横屏试看铺满卡片；竖屏和方形视频保持原始比例完整显示，不裁剪、不拉伸。
-                    landscapeVideo = if (videoSize.unappliedRotationDegrees % 180 == 0)
-                        videoSize.width > videoSize.height
-                    else videoSize.height > videoSize.width
-                    surface.resizeMode =
-                        if (landscapeVideo) AspectRatioFrameLayout.RESIZE_MODE_ZOOM
-                        else AspectRatioFrameLayout.RESIZE_MODE_FIT
+                    if (owns()) updatePreviewAspectRatio(videoSize)
                 }
                 override fun onRenderedFirstFrame() {
                     if (!owns()) return
+                    // 换集后的尺寸可能与上一集相同，首帧时也同步一次当前比例。
+                    updatePreviewAspectRatio(videoSize)
                     firstFrame = true
                     firstFrameAt = android.os.SystemClock.elapsedRealtime()
                     android.util.Log.i("HongguoTV", "Home first-frame elapsedMs=${firstFrameAt - startedAt} totalMs=${firstFrameAt - selectedAt} from=$frameFrom")
@@ -674,6 +667,12 @@ internal class TvHomePlayback(
                 }
             })
         }
+    }
+
+    private fun updatePreviewAspectRatio(size: VideoSize) {
+        if (size.width <= 0 || size.height <= 0) return
+        val aspectRatio = size.width * size.pixelWidthHeightRatio / size.height
+        onPreviewAspectRatio(aspectRatio.takeIf { it.isFinite() && it > 1f })
     }
 
     private fun finishEpisode() {
@@ -742,6 +741,7 @@ internal class TvHomePlayback(
         previous?.pauseReadAhead(cancelReads = true)
         player?.stop(); player?.clearMediaItems()
         previous?.close()
+        onPreviewAspectRatio(null)
         activeItem?.let { preloadManager?.remove(it) }
         activeItem = null
         mountedSource = null
