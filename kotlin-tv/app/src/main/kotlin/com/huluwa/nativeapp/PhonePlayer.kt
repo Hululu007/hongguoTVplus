@@ -92,6 +92,7 @@ class PhonePlayer(
     private var portraitFullscreenButton: View? = null
     private var centerPlay: ImageView? = null
     private var buffering: ProgressBar? = null
+    private var seekStatus: TextView? = null
     private var errorBlock: View? = null
     private var errorText: TextView? = null
     /** 长按倍速状态：只保留底部黄色一行提示，长按期间播放页其余信息全部隐藏。 */
@@ -111,7 +112,7 @@ class PhonePlayer(
     private var episodeCount = 0
     private var favorite = false
     /** 最近一次 refresh 的播放态与时间，切换皮肤（旋转）重建控件后用来补一次显示。 */
-    private var lastPlaying = false
+    private var lastPlayRequested = false
     private var lastPosition = 0L
     private var lastDuration = 0L
 
@@ -181,6 +182,11 @@ class PhonePlayer(
             visibility = View.GONE
         }
         videoHost?.addView(buffering, FrameLayout.LayoutParams(dp(40), dp(40), Gravity.CENTER))
+        seekStatus = text("正在定位", 13f).apply {
+            translationY = dp(34).toFloat()
+            visibility = View.GONE
+        }
+        videoHost?.addView(seekStatus, FrameLayout.LayoutParams(-2, -2, Gravity.CENTER))
 
         val error = column().apply {
             background = TvStyle.shape(activity, Color.argb(210, 0, 0, 0), radius = 14)
@@ -540,24 +546,35 @@ class PhonePlayer(
 
     /** 播放状态变化时立即调用，定时刷新时同步进度。 */
     fun refresh(
-        playing: Boolean,
+        playRequested: Boolean,
         position: Long,
         duration: Long,
+        bufferedProgress: Int,
+        seekable: Boolean,
+        seeking: Boolean,
         bufferingNow: Boolean,
         error: String?,
         speed: String,
     ) {
-        lastPlaying = playing; lastPosition = position; lastDuration = duration
+        lastPlayRequested = playRequested; lastPosition = position; lastDuration = duration
+        seekBar?.isEnabled = seekable
+        seekBar?.bufferedProgress = bufferedProgress
         if (seekBar?.scrubbing != true) {
             seekBar?.progress = if (duration > 0) (position * 1000 / duration).toInt().coerceIn(0, 1000) else 0
         }
-        centerPlay?.visibility = if (!playing && !bufferingNow && error == null) View.VISIBLE else View.GONE
+        centerPlay?.visibility = if (!playRequested && !bufferingNow && error == null) View.VISIBLE else View.GONE
         buffering?.visibility = if (bufferingNow && error == null) View.VISIBLE else View.GONE
+        seekStatus?.visibility = if (seeking && error == null) View.VISIBLE else View.GONE
         errorBlock?.visibility = if (error != null) View.VISIBLE else View.GONE
         if (error != null) errorText?.text = error
         speedLabel?.text = speed
-        playPauseButton?.setImageResource(if (playing) R.drawable.ic_pause else R.drawable.ic_play_arrow)
+        playPauseButton?.setImageResource(if (playRequested) R.drawable.ic_pause else R.drawable.ic_play_arrow)
         if (seekBar?.scrubbing != true) timeText?.text = "${formatTime(position)} / ${formatTime(duration)}"
+    }
+
+    fun showSeekControls(): PlaybackSeekBar? {
+        if (uiHidden) setUiHidden(false)
+        return seekBar
     }
 
     fun isFullscreen() = fullscreen
@@ -905,13 +922,9 @@ class PhonePlayer(
             thumbRadiusDp = 2.5f,
             trackHeightDp = 1.5f,
         ).apply { max = 1000 }
-        bar.onScrub = scrub@{ ratio, final ->
-            val duration = activity.playerDuration
-            if (duration <= 0 || !activity.phonePlaybackReady) return@scrub
-            if (final) activity.seekToPhone((duration * ratio).toLong())
-        }
+        activity.bindPlaybackSeekBar(bar)
         seekBar = bar
-        seek.addView(bar, rowLp(0, dp(24)).apply { weight = 1f })
+        seek.addView(bar, rowLp(0, dp(36)).apply { weight = 1f })
         bottomBar.addView(seek, rowLp(-1, -2))
 
         // 「选集 · 全N集」整行按钮 + 收藏；全屏入口独立放到横向视频下方。
@@ -981,13 +994,9 @@ class PhonePlayer(
             thumbRadiusDp = 2.5f,
             trackHeightDp = 1.5f,
         ).apply { max = 1000 }
-        bar.onScrub = scrub@{ ratio, final ->
-            val duration = activity.playerDuration
-            if (duration <= 0 || !activity.phonePlaybackReady) return@scrub
-            if (final) activity.seekToPhone((duration * ratio).toLong())
-        }
+        activity.bindPlaybackSeekBar(bar)
         seekBar = bar
-        seek.addView(bar, rowLp(0, dp(24)).apply { weight = 1f })
+        seek.addView(bar, rowLp(0, dp(36)).apply { weight = 1f })
         bottomBar.addView(seek, rowLp(-1, -2))
 
         val actions = row().apply { setPadding(dp(8), 0, dp(8), 0) }
@@ -1033,7 +1042,7 @@ class PhonePlayer(
     private fun applyFullscreenUi() {
         updateVideoLayout()
         fullscreenButton?.setImageResource(if (fullscreen) R.drawable.ic_fullscreen_exit else R.drawable.ic_fullscreen)
-        playPauseButton?.setImageResource(if (lastPlaying) R.drawable.ic_pause else R.drawable.ic_play_arrow)
+        playPauseButton?.setImageResource(if (lastPlayRequested) R.drawable.ic_pause else R.drawable.ic_play_arrow)
         timeText?.text = "${formatTime(lastPosition)} / ${formatTime(lastDuration)}"
     }
 
@@ -1218,7 +1227,7 @@ class PhonePlayer(
         seriesTitleText = null; introText = null; introToggle = null; episodePickerText = null
         playPauseButton = null; timeText = null; fsEpisodeButton = null
         seekBar = null; favoriteButton = null; fullscreenButton = null; portraitFullscreenButton = null
-        centerPlay = null; buffering = null; errorBlock = null; errorText = null
+        centerPlay = null; buffering = null; seekStatus = null; errorBlock = null; errorText = null
         speedBoostImmersivePending?.let { portraitInfoContent?.removeCallbacks(it) }
         speedBoostImmersivePending = null
         speedBoostOverlay = null; speedBoostLabel = null; portraitInfoContent = null

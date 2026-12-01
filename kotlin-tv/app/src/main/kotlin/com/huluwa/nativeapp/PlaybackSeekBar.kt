@@ -14,7 +14,7 @@ import android.view.View
  *
  * 为什么不用系统 SeekBar：TV 主题下它的 thumb 又小又难瞄，轨道粗细也不受控。
  * 这里轨道只画 4dp，可点区域却有 28dp——鼠标落在轨道上下十来像素都能按住，
- * 按下即跳、横向拖动跟手。滚轮停在条上滚是 ±10 秒，滚在画面别处仍是换集，
+ * 拖动时预览目标、松手后跳转。滚轮停在条上按设定步长跳转，滚在画面别处仍是换集，
  * 两种手势靠「指针有没有落在条上」天然分开。
  *
  * 拖动期间对 [progress] 的写入会被忽略：播放器每秒刷新一次进度，
@@ -50,23 +50,20 @@ class PlaybackSeekBar(
             invalidate()
         }
 
-    /** 拖动回调：ratio 为 0..1，final 表示松手（调用方据此决定要不要真正 seek）。 */
-    var onScrub: ((ratio: Float, final: Boolean) -> Unit)? = null
+    var bufferedProgress: Int = 0
+        set(value) {
+            field = value.coerceIn(0, max)
+            invalidate()
+        }
 
-    /** 拖动时的实时回调（用来把「定位到 12:34」写到文字上）。 */
     var onScrubPreview: ((ratio: Float) -> Unit)? = null
+    var onScrubCommit: ((ratio: Float) -> Unit)? = null
+    var onScrubCancel: (() -> Unit)? = null
+    var onScrollStep: ((direction: Int) -> Unit)? = null
 
-    /** 滚轮步长：正数向后、负数向前，单位毫秒。 */
-    var scrollStepMs = 10_000L
-
-    /** 滚轮在进度条上滚动时回调（正=快进）。 */
-    var onScrollStep: ((deltaMs: Long) -> Unit)? = null
-
-    /** 正在被按住拖动。上层据此暂停每秒的进度刷新。 */
-    var scrubbing: Boolean = false
-        private set
-
+    val scrubbing: Boolean get() = dragging
     private var dragging = false
+    private var pointerId = -1
     private var hovered = false
     private val density = resources.displayMetrics.density
     private val trackHeight = trackHeightDp * density
@@ -74,6 +71,7 @@ class PlaybackSeekBar(
     private val thumbHoverRadius = (thumbRadiusDp + 2f) * density
     private val thumbDragRadius = (thumbRadiusDp + 3f) * density
     private val trackPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = trackColor }
+    private val bufferPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = 0x70FFFFFF }
     private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = fillColor }
     private val thumbPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = fillColor }
     private val rect = RectF()
@@ -88,10 +86,15 @@ class PlaybackSeekBar(
     override fun onDraw(canvas: Canvas) {
         val cy = height / 2f
         val w = width.toFloat()
-        if(w <= 0f) return
+        if(w <= trackHeight) return
         val radius = trackHeight / 2
         rect.set(0f, cy - radius, w, cy + radius)
         canvas.drawRoundRect(rect, radius, radius, trackPaint)
+        if (bufferedProgress > current) {
+            val bufferedRight = (w * bufferedProgress / max).coerceIn(radius, w)
+            rect.set(0f, cy - radius, bufferedRight, cy + radius)
+            canvas.drawRoundRect(rect, radius, radius, bufferPaint)
+        }
         val ratio = (current.toFloat() / max).coerceIn(0f, 1f)
         val fillRight = (w * ratio).coerceIn(radius, w)
         if(ratio > 0f) {
@@ -107,48 +110,75 @@ class PlaybackSeekBar(
     }
 
     override fun onTouchEvent(event: MotionEvent): Boolean {
-        if(!isEnabled || !isClickable) return false
-        when(event.actionMasked) {
+        if (!isEnabled || !isClickable) {
+            val wasDragging = dragging
+            cancelScrub()
+            return wasDragging
+        }
+        when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
-                dragging = true; scrubbing = true
-                // 进度条在 ScrollView 里：不 disallow 的话，稍微带点垂直分量的拖动会被
-                // 外层当成滚动拦走，表现就是拖到一半突然不动
+                dragging = true
+                pointerId = event.getPointerId(0)
                 parent?.requestDisallowInterceptTouchEvent(true)
-                applyTouch(event.x, false)
+                previewAt(event.x)
                 return true
             }
-            MotionEvent.ACTION_MOVE -> if(dragging) return applyTouch(event.x, false)
-            MotionEvent.ACTION_UP -> {
-                if(dragging) {
-                    dragging = false
-                    applyTouch(event.x, true)
-                    scrubbing = false
-                    performClick()
-                    return true
-                }
+            MotionEvent.ACTION_MOVE -> if (dragging) {
+                val index = event.findPointerIndex(pointerId)
+                if (index >= 0) previewAt(event.getX(index)) else cancelScrub()
+                return true
             }
-            MotionEvent.ACTION_CANCEL -> {
-                if(dragging) { dragging = false; scrubbing = false; invalidate() }
+            MotionEvent.ACTION_UP -> if (dragging) {
+                val ratio = positionRatio(event.x)
+                endScrub()
+                onScrubCommit?.invoke(ratio)
+                performClick()
+                return true
+            }
+            MotionEvent.ACTION_POINTER_UP -> if (dragging && event.getPointerId(event.actionIndex) == pointerId) {
+                cancelScrub()
+                return true
+            }
+            MotionEvent.ACTION_CANCEL -> if (dragging) {
+                cancelScrub()
+                return true
             }
         }
         return super.onTouchEvent(event)
     }
 
-    private fun applyTouch(x: Float, final: Boolean): Boolean {
-        val w = width.coerceAtLeast(1)
-        val ratio = (x / w).coerceIn(0f, 1f)
+    fun cancelScrub() {
+        if (!dragging) return
+        endScrub()
+        onScrubCancel?.invoke()
+    }
+
+    override fun onDetachedFromWindow() {
+        cancelScrub()
+        super.onDetachedFromWindow()
+    }
+
+    private fun endScrub() {
+        dragging = false
+        pointerId = -1
+        parent?.requestDisallowInterceptTouchEvent(false)
+        invalidate()
+    }
+
+    private fun positionRatio(x: Float) = (x / width.coerceAtLeast(1)).coerceIn(0f, 1f)
+
+    private fun previewAt(x: Float) {
+        val ratio = positionRatio(x)
         current = (ratio * max).toInt().coerceIn(0, max)
         invalidate()
         onScrubPreview?.invoke(ratio)
-        onScrub?.invoke(ratio, final)
-        return true
     }
 
     /** 鼠标滚轮：只在指针停在进度条上时生效，画面其它位置的滚轮仍归换集手势。 */
     override fun onGenericMotionEvent(event: MotionEvent): Boolean {
-        if(event.actionMasked == MotionEvent.ACTION_SCROLL && event.isFromSource(InputDevice.SOURCE_MOUSE)) {
+        if(isEnabled && !dragging && onScrollStep != null && event.actionMasked == MotionEvent.ACTION_SCROLL && event.isFromSource(InputDevice.SOURCE_MOUSE)) {
             val delta = event.getAxisValue(MotionEvent.AXIS_VSCROLL)
-            if(delta != 0f) { onScrollStep?.invoke(if(delta > 0) scrollStepMs else -scrollStepMs); return true }
+            if(delta != 0f) { onScrollStep?.invoke(if(delta > 0) 1 else -1); return true }
         }
         return super.onGenericMotionEvent(event)
     }

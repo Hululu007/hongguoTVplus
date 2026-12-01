@@ -27,7 +27,7 @@ class PlaybackExtras(context: Context) {
         get() = prefs.getInt(KEY_SEEK_STEP, 10).takeIf { it in SEEK_STEPS } ?: 10
         set(value) { prefs.edit().putInt(KEY_SEEK_STEP, value).apply() }
 
-    /** 长按右键快进时使用的倍速。 */
+    /** 长按专用快进键时使用的倍速。 */
     var longPressSpeed: Float
         get() = prefs.getFloat(KEY_FAST_SPEED, 3f).takeIf { it in FAST_SPEEDS } ?: 3f
         set(value) { prefs.edit().putFloat(KEY_FAST_SPEED, value).apply() }

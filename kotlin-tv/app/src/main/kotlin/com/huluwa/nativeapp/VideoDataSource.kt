@@ -8,10 +8,16 @@ import androidx.media3.datasource.DataSpec
 import com.hongguotv.core.EpisodeDiskCache
 import com.hongguotv.core.MediaCrypto
 import com.hongguotv.core.RemoteVideo
+import java.io.RandomAccessFile
 
 /** 播放取数：完整与部分缓存均按已落盘区间优先读取，缺口回落在线分块读取。 */
 @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
-class VideoDataSource(private val video: RemoteVideo, private val disk: () -> EpisodeDiskCache? = { null }): BaseDataSource(!video.isLocal) {
+class VideoDataSource(
+    private val video: RemoteVideo,
+    private val disk: () -> EpisodeDiskCache? = { null },
+    private val readVideo: (Long, Int) -> ByteArray = video::read,
+): BaseDataSource(!video.isLocal) {
+    private var localInput: RandomAccessFile? = null
     private var position=0L
     private var remaining=0L
     private var opened=false
@@ -25,12 +31,23 @@ class VideoDataSource(private val video: RemoteVideo, private val disk: () -> Ep
         if(position>video.total) throw java.io.IOException("读取位置超出视频长度")
         remaining=if(spec.length==C.LENGTH_UNSET.toLong()) video.total-position else minOf(spec.length,video.total-position)
         meta=null; activeDisk=null; diskUnavailable=false
+        // 本地 MP4 按本次打开复用文件句柄，避免提取器每次读取都重新打开文件。
+        video.localFile?.let { file ->
+            localInput = RandomAccessFile(file, "r")
+            localInput?.seek(position)
+        }
         opened=true; transferStarted(spec); return remaining
     }
     override fun read(target: ByteArray,targetOffset: Int,length: Int): Int {
         if(length==0) return 0
         if(remaining==0L) return C.RESULT_END_OF_INPUT
         val want=minOf(length.toLong(),remaining,64*1024L).toInt()
+        localInput?.let { input ->
+            val count = input.read(target, targetOffset, want)
+            if (count <= 0) throw java.io.EOFException("离线视频提前结束")
+            position += count; remaining -= count; bytesTransferred(count)
+            return count
+        }
         // 缓存池可在播放中开关；下载在媒体源打开后完成时，也应从后续读取开始命中。
         val cache=if (video.isLocal) null else disk()
         if(cache!==activeDisk) { activeDisk=cache; meta=null; diskUnavailable=false }
@@ -51,11 +68,17 @@ class VideoDataSource(private val video: RemoteVideo, private val disk: () -> Ep
             }
         }
         // 按提取器的读取量解密，避免只要几 KB 却同步等待并解密整块 2 MiB。
-        val bytes=video.read(position,want)
+        val bytes=readVideo(position,want)
         if(bytes.isEmpty()) throw java.io.EOFException("视频分段意外结束")
         bytes.copyInto(target,targetOffset)
         position+=bytes.size; remaining-=bytes.size; bytesTransferred(bytes.size); return bytes.size
     }
     override fun getUri()=uri
-    override fun close() { uri=null; meta=null; activeDisk=null; if(opened) { opened=false; transferEnded() } }
+    override fun close() {
+        val input = localInput
+        localInput = null; uri = null; meta = null; activeDisk = null
+        try { input?.close() } finally {
+            if (opened) { opened = false; transferEnded() }
+        }
+    }
 }

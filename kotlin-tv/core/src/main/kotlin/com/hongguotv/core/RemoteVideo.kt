@@ -46,7 +46,8 @@ class RemoteVideo(
             }
         }
     }
-    private var localFile: File? = null
+    var localFile: File? = null
+        private set
     val isLocal get() = localFile != null
     @Volatile private var closed=false
     private val calls=mutableSetOf<Call>()
@@ -258,6 +259,39 @@ class RemoteVideo(
         synchronized(lock) { lastRead=end-1; evictLocked(); lock.notifyAll() }
         return decrypted
     }
+    /** 缩略图读取复用主播放器已有分块，额外下载只保存在本次抽帧内，不改变正片预读位置。 */
+    fun previewReader(networkBudgetBytes: Int): (Long, Int) -> ByteArray {
+        val previewChunks = mutableMapOf<Long, ByteArray>()
+        var budget = networkBudgetBytes
+        return read@{ start, length ->
+            if (closed) throw IOException("预览片源已关闭")
+            if (start >= total) return@read byteArrayOf()
+            val end = minOf(start + length, total)
+            val bytes = ByteArray((end - start).toInt())
+            var position = start
+            if (position < prepared.header.size) {
+                val count = (minOf(end, prepared.header.size.toLong()) - position).toInt()
+                prepared.header.copyInto(bytes, 0, position.toInt(), position.toInt() + count)
+                position += count
+            }
+            while (position < end) {
+                val key = position - position % chunkBytes
+                val chunk = synchronized(lock) { cache[key] } ?: previewChunks[key] ?: run {
+                    val cost = minOf(total - key, chunkBytes.toLong()).toInt()
+                    if (cost > budget) throw IOException("目标预览尚未缓存")
+                    budget -= cost
+                    fetchChunk(key).bytes.also { previewChunks[key] = it }
+                }
+                val offset = (position - key).toInt()
+                val count = minOf(chunk.size - offset, (end - position).toInt())
+                if (count <= 0) throw IOException("预览分段数据不完整")
+                chunk.copyInto(bytes, (position - start).toInt(), offset, offset + count)
+                position += count
+            }
+            MediaCrypto.decrypt(bytes, start, info.key, prepared)
+        }
+    }
+
     override fun close() {
         synchronized(lock) { closed=true; lock.notifyAll() }
         aheadThread?.interrupt()

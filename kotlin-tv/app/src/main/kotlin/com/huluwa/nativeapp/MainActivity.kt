@@ -593,6 +593,10 @@ class MainActivity: Activity() {
     private var mouseSeen=false
     private var speedDialog: AlertDialog?=null
     private var pendingSeek: Long?=null
+    private var remoteSeekKey=KeyEvent.KEYCODE_UNKNOWN
+    private var touchSeekBar: PlaybackSeekBar?=null
+    private var seekPreview: PlaybackSeekPreview?=null
+    private var seekInProgress=false
     private var playError=false
     private var lastSaved=0L
     private var quality=""
@@ -647,7 +651,7 @@ class MainActivity: Activity() {
         }
     }
     private val hideHud=Runnable { if(screen=="player" && canAutoHideHud() && player?.isPlaying==true && !playError) hidePlaybackOverlay() }
-    private val seekRunnable=Runnable { pendingSeek?.let { player?.seekTo(it) }; pendingSeek=null }
+    private val remoteSeekTimeout=Runnable { finishRemoteSeek(commit=true) }
     private fun dp(value: Number)=(value.toFloat()*resources.displayMetrics.density).toInt()
     private fun widthDp()=resources.displayMetrics.widthPixels/resources.displayMetrics.density
     private fun heightDp()=resources.displayMetrics.heightPixels/resources.displayMetrics.density
@@ -781,7 +785,13 @@ class MainActivity: Activity() {
             networkRegistered=true
         }
         favoriteMonitor=FavoriteMonitor(library,repository) { refreshFavoriteLabels() }
-        mediaSession=TvMediaSession(this,{ if(foreground && screen=="player") requestPlayback(true) },{ if(foreground && screen=="player") requestPlayback(false) },{ position -> if(foreground && screen=="player") seekTo(position) },{ direction -> skipEpisode(direction) },{ if(foreground && screen=="player") returnToDetail() })
+        mediaSession=TvMediaSession(this,
+            onPlay={ if(foreground && screen=="player") requestPlayback(true) },
+            onPause={ if(foreground && screen=="player") requestPlayback(false) },
+            onSeek={ position -> if(foreground && screen=="player") seekTo(position) },
+            onStep={ direction -> if(foreground && screen=="player") stepPlayback(direction) },
+            onSkip={ direction -> skipEpisode(direction) },
+            onStop={ if(foreground && screen=="player") returnToDetail() })
         activityInitialized=true
         playbackAlgorithms.addListener(playbackAlgorithmListener)
         playbackAlgorithms.addUnavailableListener(playbackAlgorithmUnavailableListener)
@@ -4299,6 +4309,8 @@ class MainActivity: Activity() {
         }
         if(!offlineOnly) playbackAlgorithms.beginPlayback(data.series.id)
         cancelSkipUnplayable()
+        resetPlaybackSeek()
+        stopFastForward(refreshUi=false)
         val playbackStarted=android.os.SystemClock.elapsedRealtime()
         // 切集先撤掉后台整集下载的带宽占用，首帧和当前集缓冲就绪后逐步恢复。
         playbackFirstFrameRendered=false; tvVideoFrameWaitStartedAt=0L
@@ -4322,7 +4334,7 @@ class MainActivity: Activity() {
             playbackSession?.pauseForSwitch()
             video?.let { android.util.Log.w("HongguoTV","Prefetch episode=${episodeIndex+1} ${it.stats()}") }
             video?.setPlaybackActive(false); video=null
-            main.removeCallbacks(hideHud); main.removeCallbacks(seekRunnable); pendingSeek=null
+            main.removeCallbacks(hideHud)
         } else releasePlayer(preservePlaybackCache=true)
         if(retrying) ensurePlaybackCache().invalidate(data.episodes[selectedIndex])
         // 播放页不展示海报，但返回详情仍要复用同一张位图；清理解绑即可，位图由内存回调统一回收。
@@ -4452,21 +4464,8 @@ class MainActivity: Activity() {
             // 保留宽触摸命中区，轨道按参考 TV 样式使用细线与暖橙定位点。
             progressBar=PlaybackSeekBar(this,trackColor=Color.argb(70,255,255,255),fillColor=TvStyle.accent,
                 thumbRadiusDp=4f,trackHeightDp=3f).apply { max=1000 }
-            progressBar.onScrubPreview=preview@{ ratio ->
-                val p=player ?: return@preview
-                val duration=p.duration
-                if(duration<=0 || screen!="player") return@preview
-                main.removeCallbacks(hideHud)
-                playbackText.text="定位到 ${formatTime((duration*ratio).toLong())} / ${formatTime(duration)}"
-            }
-            progressBar.onScrub=scrub@{ ratio,final ->
-                val p=player ?: return@scrub
-                val duration=p.duration
-                if(duration<=0 || !playbackReady) return@scrub
-                if(final) seekTo((duration*ratio).toLong())
-            }
-            progressBar.onScrollStep={ delta -> seekTo(currentPosition()+delta) }
-            hud.addView(progressBar,lp(-1,dp(26)))
+            bindPlaybackSeekBar(progressBar)
+            hud.addView(progressBar,lp(-1,dp(38)))
             // 鼠标一动就显示退出按钮；遥控一按（见 dispatchKeyEvent）再收回去
             TvPointer.onHover(root) { if(!mouseSeen) { mouseSeen=true; refreshPointerUi() } }
             controls=column().apply { visibility=View.GONE }
@@ -4483,7 +4482,13 @@ class MainActivity: Activity() {
         }
         playbackTitle.text="${data.series.title}  ·  第 ${episodeIndex+1} 集"
         addressRequestedAt=android.os.SystemClock.elapsedRealtime()
-        playbackText.text="正在获取播放地址…"; progressBar.progress=0; progressBar.visibility=View.VISIBLE; hidePlaybackOverlay()
+        playbackText.text=if (offlineOnly) "正在打开离线视频…" else "正在获取播放地址…"
+        progressBar.progress=0
+        progressBar.bufferedProgress=0
+        progressBar.isEnabled=false
+        progressBar.visibility=View.VISIBLE
+        hidePlaybackOverlay()
+        refreshPhonePlayerNow()
         // hud 默认隐藏，取址期间屏幕是全黑的：单独挂一个转圈，用户至少知道没死机。
         recoverySpinner?.visibility=View.VISIBLE
         controls.removeAllViews(); controls.visibility=View.GONE; tvPlaybackStatus?.visibility=View.GONE; tvPlaybackStatus=null; sleepButton=null; tvPlaybackMenu=null
@@ -4534,7 +4539,10 @@ class MainActivity: Activity() {
                 }
                 override fun onPlaybackStateChanged(state: Int) {
                     if(!active()) return
+                    if(state!=Player.STATE_BUFFERING) seekInProgress=false
+                    if(state==Player.STATE_BUFFERING) seekPreview?.pauseNetwork()
                     if(state==Player.STATE_READY) markReady()
+                    else if(hud.visibility==View.VISIBLE) updatePlaybackText()
                     refreshTvPlaybackLoading()
                     if(state==Player.STATE_BUFFERING || state==Player.STATE_IDLE) scheduleDiskCache()
                     if(state==Player.STATE_BUFFERING && !firstReady && rebufferStart==0L) { rebufferStart=android.os.SystemClock.elapsedRealtime(); android.util.Log.w("HongguoTV","Rebuffer start episode=${episodeIndex+1} positionMs=${p.currentPosition}") }
@@ -4573,7 +4581,9 @@ class MainActivity: Activity() {
                     playbackReady=false; playError=false; incompatibleSkips=0
                     recovery.reset(); autoRecovery=false; cancelRecovery()
                     downgradeEpisode=nextId; downgradeCount=0
-                    startPosition=0; pendingSeek=null; outroTriggered=false; ffActive=false
+                    resetPlaybackSeek()
+                    stopFastForward(refreshUi=false)
+                    startPosition=0; outroTriggered=false
                     outroSkipSeconds=library.skipMark(data.series.id)?.outroSeconds ?: 0
                     // 交接只更新逐集状态，保留用户暂停、生命周期暂停与定时停止的播放意图。
                     library.setWatched(data.series.id,false)
@@ -4618,8 +4628,11 @@ class MainActivity: Activity() {
                         Player.EVENT_PLAY_WHEN_READY_CHANGED,
                         Player.EVENT_PLAYBACK_STATE_CHANGED,
                         Player.EVENT_PLAYER_ERROR,
+                        Player.EVENT_AVAILABLE_COMMANDS_CHANGED,
+                        Player.EVENT_TIMELINE_CHANGED,
                     )) {
                         refreshPhonePlayerNow()
+                        if (hud.visibility==View.VISIBLE) updatePlaybackText()
                         refreshTvPauseButton()
                     }
                 }
@@ -4995,7 +5008,7 @@ class MainActivity: Activity() {
         if(Build.VERSION.SDK_INT>=23) return connectivity.getNetworkCapabilities(connectivity.activeNetwork)?.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)==true
         @Suppress("DEPRECATION") return connectivity.activeNetworkInfo?.isConnected==true
     }
-    private fun currentPosition(): Long = pendingSeek ?: player?.currentPosition?.takeIf { playbackReady } ?: startPosition
+    private fun currentPosition(): Long = player?.currentPosition?.takeIf { playbackReady } ?: startPosition
     private fun cancelRecovery() { main.removeCallbacks(retryRunnable); retryPending=false; autoRecovery=false }
     private fun scheduleRecovery() {
         if(!foreground || !playError || !autoRecovery || retryPending || tvTools.algorithmPickerShowing) return
@@ -5003,12 +5016,6 @@ class MainActivity: Activity() {
         if(!recovery.remaining) {
             autoRecovery=false
             playbackText.text="已自动重试 3 次，仍无法播放。可手动重试或切换清晰度。"
-            showManualRecoveryPanel(incompatible=false,decoding=false)
-            return
-        }
-        if (offlineOnly) {
-            autoRecovery=false
-            playbackText.text="离线文件无法播放，请删除后重新下载"
             showManualRecoveryPanel(incompatible=false,decoding=false)
             return
         }
@@ -5041,6 +5048,9 @@ class MainActivity: Activity() {
         return QualityDowngrade.next(QualityDowngrade.parse(quality),effectiveQuality())
     }
     private fun playerFailure(problem: Throwable) {
+        android.util.Log.e("HongguoTV","Playback failure: ${problem.javaClass.simpleName} msg=${problem.message}"+(if(problem is PlaybackException) " code=${problem.errorCodeName}" else "")+(if(problem is com.hongguotv.core.UnplayableVideoException && problem.diagnostic.isNotEmpty()) " "+problem.diagnostic else ""), problem)
+        resetPlaybackSeek()
+        stopFastForward(refreshUi=false)
         retryPosition=currentPosition().coerceAtLeast(0); retryAutoplay=requestedAutoplay && !sleepStopped
         saveProgress(); cancelRecovery(); cancelPrefetch()
         // 失败时默认先把按钮都藏起来，只留转圈；只有「自动重试彻底走不通」才把手动面板摆出来。
@@ -5054,6 +5064,12 @@ class MainActivity: Activity() {
             incompatible -> "本集片源暂不兼容：平台未提供电视可解码的清晰度，可播放下一集。"
             decoding -> "电视无法解码当前视频，可尝试更低清晰度。"
             else -> "播放失败，可重试或切换清晰度。"
+        }
+        if (offlineOnly || video?.isLocal==true) {
+            playbackText.text="离线文件无法播放，请重新下载此集"
+            showManualRecoveryPanel(incompatible=false,decoding=false)
+            refreshPhonePlayerNow()
+            return
         }
         // 解码失败同档重试没有意义，同档重试预算又已用尽时也不该再空转：两种情况都自动退一档。
         val lower=if(incompatible || sleepStopped || tvTools.algorithmPickerShowing) null else autoDowngradeTarget(decoding,retryable)
@@ -5074,14 +5090,16 @@ class MainActivity: Activity() {
             }
             else -> showManualRecoveryPanel(incompatible,decoding)
         }
-        android.util.Log.e("HongguoTV","Playback failure: ${problem.javaClass.simpleName} msg=${problem.message}"+(if(problem is PlaybackException) " code=${problem.errorCodeName}" else "")+(if(problem is com.hongguotv.core.UnplayableVideoException && problem.diagnostic.isNotEmpty()) " "+problem.diagnostic else ""), problem)
     }
     /** 自动重试走不通（预算耗尽 / 网络异常 / 不兼容 / 解码失败）时，才把手动操作按钮摆出来。 */
     private fun showManualRecoveryPanel(incompatible: Boolean,decoding: Boolean) {
         recoverySpinner?.visibility=View.GONE
         controls.removeAllViews(); controls.visibility=View.VISIBLE
         val actions=row(); controls.addView(actions)
-        if(incompatible) {
+        if(offlineOnly || video?.isLocal==true) {
+            addButton(actions,"立即重试") { playEpisode(episodeIndex,retryPosition,retryAutoplay) }.requestFocus()
+            addButton(actions,"退出播放") { returnToDetail() }
+        } else if(incompatible) {
             val hasNext=episodeIndex<detail?.episodes.orEmpty().lastIndex
             val hasPrev=episodeIndex>0
             // 本集放不出来时用户最想做的往往是退回上一集，只给「下一集」等于把人往前逼。
@@ -5125,6 +5143,7 @@ class MainActivity: Activity() {
         showManualRecoveryPanel(incompatible=false,decoding=false)
     }
     private fun hidePlaybackOverlay() {
+        cancelSeekPreview()
         main.removeCallbacks(hideHud)
         panel=false; controls.visibility=View.GONE; controls.clearFocus(); hud.visibility=View.GONE
         tvPlaybackHeader?.visibility=View.GONE
@@ -5164,7 +5183,7 @@ class MainActivity: Activity() {
                 return true
             }
             override fun onDoubleTap(e: MotionEvent): Boolean {
-                if(!touchPlayback || screen!="player" || playError) return false
+                if((!touchPlayback && !TvPointer.isPointer(e)) || screen!="player" || playError) return false
                 togglePlayback()
                 return true
             }
@@ -5194,13 +5213,13 @@ class MainActivity: Activity() {
     }
 
     private fun canAutoHideHud(): Boolean {
-        // 电视沿用原来的控制条显隐条件，触屏拖动与弹窗保护仅作用于手机。
+        if(touchSeekBar!=null || pendingSeek!=null || seekInProgress) return false
         if(!touchPlayback) return !panel
-        return (!panel || tvPlaybackStatus?.isAttachedToWindow==true) && !progressBar.scrubbing && TvDialog.topmostDialog()==null
+        return (!panel || tvPlaybackStatus?.isAttachedToWindow==true) && TvDialog.topmostDialog()==null
     }
     private fun scheduleHideHud() {
         main.removeCallbacks(hideHud)
-        val allow=if(touchPlayback) canAutoHideHud() && !playError else !panel
+        val allow=canAutoHideHud() && !playError
         if(screen=="player" && allow && !ffActive && player?.isPlaying==true) main.postDelayed(hideHud,4500)
     }
     override fun dispatchTouchEvent(event: MotionEvent): Boolean {
@@ -5230,6 +5249,7 @@ class MainActivity: Activity() {
         refreshTvPlaybackStatus()
         sleepButton?.text="定时 ${sleepTimer.label()}"
         if(screen!="player" || playError) return
+        progressBar.isEnabled=seekablePlayer()!=null
         // 拖动进度条时别用播放位置盖掉「定位到 12:34」：手指还按着，文字每秒跳回去像坏了
         if(progressBar.scrubbing) return
         val danmakuOn=library.danmaku
@@ -5242,6 +5262,7 @@ class MainActivity: Activity() {
             val pauseHint=if(!requestedAutoplay) "准备后保持暂停 · " else ""
             val fetching=when {
                 video!=null -> "正在缓冲…"
+                offlineOnly -> "正在打开离线视频…"
                 recovery.attempts>0 -> "正在获取播放地址…（自动重试 ${recovery.attempts}/3 · 已等 ${elapsed} 秒）"
                 elapsed>=8 -> "正在获取播放地址…（已等 ${elapsed} 秒，网络或片源较慢）"
                 else -> "正在获取播放地址…"
@@ -5251,11 +5272,14 @@ class MainActivity: Activity() {
         }
         val p=player ?: return
         val duration=p.duration.coerceAtLeast(0); val position=pendingSeek ?: p.currentPosition
-        val state=when { ffActive -> "3× 快进中"; p.playbackState==Player.STATE_BUFFERING -> "缓冲中"; p.playbackState==Player.STATE_ENDED -> "本集已结束"; !p.playWhenReady -> "已暂停"; else -> "正在播放" }
+        val state=if (pendingSeek!=null) "定位到" else playbackStateLabel(p)
         playbackText.text="$state  ·  ${formatTime(position)} / ${formatTime(duration)}"+(if(sleepTimer.active) "  ·  定时 ${sleepTimer.label()}" else "")
-        progressBar.progress=if(duration>0) (position*1000/duration).toInt().coerceIn(0,1000) else 0
+        progressBar.progress=seekBarProgress(position,duration)
+        progressBar.bufferedProgress=seekBarProgress(p.bufferedPosition,duration)
     }
     private fun requestPlayback(play: Boolean) {
+        cancelSeekPreview()
+        if (!play) stopFastForward(refreshUi=false)
         requestedAutoplay=play; pausedForLifecycle=!play
         // 用户亲手按的播放/暂停：只有这里（和定时停止）能改写自动连播的判定依据。
         userPausedIntentionally=!play
@@ -5267,11 +5291,117 @@ class MainActivity: Activity() {
         playerScreenOn=play; refreshScreenOn()
         showHud(); updatePlaybackText(); syncMediaSession(); if(panel && episodePanel==null && tvPlaybackMenu?.isAttachedToWindow!=true) showPanel()
     }
-    private fun togglePlayback()=requestPlayback(!(if(playbackReady) player?.playWhenReady ?: requestedAutoplay else requestedAutoplay))
+    private fun togglePlayback()=requestPlayback(!playbackRequested())
+
+    private fun playbackRequested(): Boolean = when {
+        sleepStopped || playError -> false
+        !playbackReady || episodePanel!=null -> requestedAutoplay
+        player?.playbackState==Player.STATE_ENDED -> false
+        else -> player?.playWhenReady ?: requestedAutoplay
+    }
+
+    private fun playbackStateLabel(p: Player?): String = when {
+        sleepStopped -> "定时停止"
+        playError -> "播放失败"
+        seekInProgress -> "正在定位"
+        p?.playbackState==Player.STATE_ENDED -> "本集已结束"
+        ffActive && p?.isPlaying==true -> "${PlaybackSpeed.label(p.playbackParameters.speed)} 快进中"
+        !playbackRequested() -> "已暂停"
+        !playbackReady -> "正在加载"
+        p?.playbackState==Player.STATE_BUFFERING -> "缓冲中"
+        p?.isPlaying==true -> "正在播放"
+        else -> "等待播放"
+    }
+
+    private fun seekablePlayer(): ExoPlayer? {
+        if (!foreground || screen!="player" || !playbackReady || playError) return null
+        val p=player ?: return null
+        return p.takeIf {
+            it.duration>0 && it.currentMediaItem?.mediaId==detail?.episodes?.getOrNull(episodeIndex) &&
+                it.isCommandAvailable(Player.COMMAND_SEEK_IN_CURRENT_MEDIA_ITEM) && it.isCurrentMediaItemSeekable
+        }
+    }
+
+    private fun seekTarget(position: Long,duration: Long) = position.coerceIn(0L,(duration-500L).coerceAtLeast(0L))
+    private fun seekBarProgress(position: Long,duration: Long) =
+        if (duration>0) (position.coerceIn(0L,duration)*1000/duration).toInt() else 0
+
+    internal fun bindPlaybackSeekBar(bar: PlaybackSeekBar) {
+        bar.isEnabled=false
+        bar.onScrubPreview=preview@{ ratio ->
+            val p=seekablePlayer() ?: return@preview
+            if (touchSeekBar!==bar) {
+                finishRemoteSeek(commit=false)
+                touchSeekBar=bar
+                stopFastForward(refreshUi=false)
+            }
+            val target=seekTarget((p.duration*ratio.toDouble()).toLong(),p.duration)
+            showSeekPreview(bar,target,p)
+        }
+        bar.onScrubCommit=commit@{ ratio ->
+            if (touchSeekBar!==bar) return@commit
+            touchSeekBar=null
+            val p=seekablePlayer()
+            if (p==null) { cancelSeekPreview(); refreshAfterSeek(); return@commit }
+            seekTo((p.duration*ratio.toDouble()).toLong())
+        }
+        bar.onScrubCancel={
+            if (touchSeekBar===bar) {
+                touchSeekBar=null
+                cancelSeekPreview()
+                refreshAfterSeek()
+            }
+        }
+        bar.onScrollStep=::stepPlayback
+    }
+
+    private fun showSeekPreview(bar: PlaybackSeekBar,target: Long,p: ExoPlayer) {
+        main.removeCallbacks(hideHud)
+        val time="${formatTime(target)} / ${formatTime(p.duration)}"
+        if (!phonePlayerLayout()) playbackText.text="定位到 $time"
+        val bufferedMs=p.bufferedPosition-p.currentPosition
+        val allowNetwork=p.playbackState==Player.STATE_READY && prefetchMemoryReady() &&
+            (!p.playWhenReady || p.bufferedPercentage==100 || bufferedMs>=5_000L*p.playbackParameters.speed)
+        val preview=seekPreview ?: PlaybackSeekPreview(root,main).also { seekPreview=it }
+        preview.show(bar,(target.toDouble()/p.duration).toFloat(),target,time,video,episodeDiskCache,allowNetwork)
+    }
+
+    private fun cancelSeekPreview() {
+        val bar=touchSeekBar
+        touchSeekBar=null
+        bar?.cancelScrub()
+        remoteSeekKey=KeyEvent.KEYCODE_UNKNOWN
+        pendingSeek=null
+        main.removeCallbacks(remoteSeekTimeout)
+        seekPreview?.hide()
+    }
+
+    private fun resetPlaybackSeek() {
+        cancelSeekPreview()
+        seekInProgress=false
+        seekPreview?.reset()
+    }
+
+    private fun refreshAfterSeek() {
+        if (phonePlayerLayout()) refreshPhonePlayerNow() else showHud()
+        syncMediaSession()
+    }
+
+    private fun stepPlayback(direction: Int) {
+        seekTo(currentPosition()+direction*extras.seekStepSeconds*1000L)
+    }
+
     private fun seekTo(position: Long) {
-        val p=player ?: return; if(!playbackReady || p.duration<=0) return
-        main.removeCallbacks(seekRunnable); pendingSeek=null
-        p.seekTo(position.coerceIn(0,(p.duration-500).coerceAtLeast(0))); updatePlaybackText(); syncMediaSession(); showHud()
+        cancelSeekPreview()
+        val p=seekablePlayer() ?: return
+        val target=seekTarget(position,p.duration)
+        seekInProgress=target!=p.currentPosition
+        if (seekInProgress) {
+            p.seekTo(target)
+            if (p.playbackState!=Player.STATE_BUFFERING) seekInProgress=false
+            if (!p.playWhenReady) saveProgress()
+        }
+        refreshAfterSeek()
     }
     /** 返回是否真的切换了集数（越界返回 false），切换成功时短暂显示 hud 反馈。 */
     private fun skipEpisode(direction: Int): Boolean {
@@ -5284,15 +5414,18 @@ class MainActivity: Activity() {
         val data=detail ?: return; val p=player
         val state=when {
             playError -> android.media.session.PlaybackState.STATE_ERROR
-            sleepStopped || !requestedAutoplay || (p!=null && !p.playWhenReady) -> android.media.session.PlaybackState.STATE_PAUSED
+            p?.playbackState==Player.STATE_ENDED -> android.media.session.PlaybackState.STATE_STOPPED
+            !playbackRequested() -> android.media.session.PlaybackState.STATE_PAUSED
             p==null || !playbackReady || p.playbackState==Player.STATE_BUFFERING -> android.media.session.PlaybackState.STATE_BUFFERING
-            p.playbackState==Player.STATE_ENDED -> android.media.session.PlaybackState.STATE_STOPPED
             p.isPlaying -> android.media.session.PlaybackState.STATE_PLAYING
             else -> android.media.session.PlaybackState.STATE_PAUSED
         }
-        mediaSession.update(data.series.title,episodeIndex,p?.duration?.coerceAtLeast(0) ?: 0,currentPosition(),effectiveSpeed(),state,episodeIndex>0,episodeIndex<data.episodes.lastIndex)
+        mediaSession.update(data.series.title,episodeIndex,p?.duration?.coerceAtLeast(0) ?: 0,currentPosition(),
+            p?.playbackParameters?.speed ?: effectiveSpeed(),state,adjacentEpisodeIndex(-1)!=null,adjacentEpisodeIndex(1)!=null,seekablePlayer()!=null)
     }
     private fun stopForSleep(saveCurrent: Boolean=true) {
+        cancelSeekPreview()
+        stopFastForward(refreshUi=false)
         sleepStopped=true; requestedAutoplay=false; retryAutoplay=false; pausedForLifecycle=true
         // 定时停止是用户设定的「到点就停」，等同于主动暂停：不能再自动连播下一集。
         userPausedIntentionally=true
@@ -5742,10 +5875,10 @@ class MainActivity: Activity() {
             step.text="快进步长  ·  ${extras.seekStepSeconds} 秒"; sync(anchor)
         }
         lateinit var speed: TextView
-        speed=button("长按快进  ·  ${PlaybackExtras.FAST_SPEEDS.first { it==extras.longPressSpeed }.toInt()}×") {
+        speed=button("专用快进键倍速  ·  ${PlaybackExtras.FAST_SPEEDS.first { it==extras.longPressSpeed }.toInt()}×") {
             val options=PlaybackExtras.FAST_SPEEDS
             extras.longPressSpeed=options[(options.indexOf(extras.longPressSpeed)+1)%options.size]
-            speed.text="长按快进  ·  ${extras.longPressSpeed.toInt()}×"
+            speed.text="专用快进键倍速  ·  ${extras.longPressSpeed.toInt()}×"
         }
         fun menuLabel()=when(extras.menuKeyAction) {
             PlaybackExtras.MENU_EPISODES -> "选集"
@@ -5784,29 +5917,64 @@ class MainActivity: Activity() {
         dialog.setOnDismissListener { if(anchor.isAttachedToWindow) anchor.requestFocus() }
         dialog.show(); step.requestFocus()
     }
-    private fun seek(direction: Int,repeat: Int) {
-        val p=player ?: return; if(!playbackReady) return
-        val duration=p.duration; if(duration<=0) return
-        val step=if(repeat>4) 30000 else extras.seekStepSeconds*1000
-        pendingSeek=((pendingSeek ?: p.currentPosition)+direction*step).coerceIn(0,(duration-500).coerceAtLeast(0))
-        main.removeCallbacks(seekRunnable); main.postDelayed(seekRunnable,250); updatePlaybackText(); showHud()
+    private fun handleRemoteSeek(event: KeyEvent): Boolean {
+        val key=event.keyCode
+        if (event.action==KeyEvent.ACTION_UP) {
+            if (key==KeyEvent.KEYCODE_MEDIA_FAST_FORWARD && ffActive) stopFastForward()
+            if (key==remoteSeekKey) finishRemoteSeek(commit=!event.isCanceled)
+            return true
+        }
+        if (event.action!=KeyEvent.ACTION_DOWN) return true
+        val p=seekablePlayer() ?: return true
+        if (touchSeekBar!=null || ffActive) return true
+        if (key==KeyEvent.KEYCODE_MEDIA_FAST_FORWARD && key==remoteSeekKey && event.repeatCount>0 && playbackRequested()) {
+            finishRemoteSeek(commit=false)
+            startFastForward()
+            return true
+        }
+        if (key!=remoteSeekKey && event.repeatCount>0) return true
+        val direction=if (key==KeyEvent.KEYCODE_DPAD_LEFT || key==KeyEvent.KEYCODE_MEDIA_REWIND) -1 else 1
+        val step=(if (event.repeatCount>4) maxOf(30,extras.seekStepSeconds) else extras.seekStepSeconds)*1000L
+        val target=seekTarget((pendingSeek ?: p.currentPosition)+direction*step,p.duration)
+        remoteSeekKey=key
+        pendingSeek=target
+        main.removeCallbacks(remoteSeekTimeout)
+        main.postDelayed(remoteSeekTimeout,1_200L)
+        val bar=if (phonePlayerLayout()) phonePlayer?.showSeekControls() else progressBar.also { showHud() }
+        if (bar!=null) showSeekPreview(bar,target,p)
+        if (phonePlayerLayout()) refreshPhonePlayerNow()
+        return true
     }
+
+    private fun finishRemoteSeek(commit: Boolean) {
+        val target=pendingSeek ?: return
+        if (commit) seekTo(target) else {
+            cancelSeekPreview()
+            refreshAfterSeek()
+        }
+    }
+
     private fun startFastForward() {
         val p=player ?: return
-        if(ffActive || !playbackReady || p.duration<=0) return
-        ffActive=true; ffSpeedBefore=p.playbackParameters.speed
-        p.setPlaybackSpeed(extras.longPressSpeed); showHud(); updatePlaybackText()
+        if (ffActive || !playbackReady || !playbackRequested()) return
+        ffActive=true
+        ffSpeedBefore=p.playbackParameters.speed
+        p.setPlaybackSpeed(extras.longPressSpeed)
+        refreshAfterSeek()
     }
-    private fun stopFastForward() {
-        if(!ffActive) return
-        ffActive=false; player?.setPlaybackSpeed(ffSpeedBefore)
-        updatePlaybackText(); showHud()
+
+    private fun stopFastForward(refreshUi: Boolean=true) {
+        if (!ffActive) return
+        ffActive=false
+        player?.setPlaybackSpeed(ffSpeedBefore)
+        if (refreshUi) refreshAfterSeek()
     }
     /** TV 底部操作菜单与横向选集栏，菜单键和下键共用同一入口。 */
     private fun showPanel() {
         if(screen!="player" || playError || phonePlayerLayout()) return
         val data=detail ?: return
-        stopFastForward()
+        stopFastForward(refreshUi=false)
+        cancelSeekPreview()
         panel=true; showHud(); controls.visibility=View.VISIBLE; controls.removeAllViews()
         tvPlaybackStatus=text("",13f,Color.rgb(188,198,214)).apply {
             maxLines=1
@@ -5835,8 +6003,7 @@ class MainActivity: Activity() {
     /** 菜单不再放播放按钮后，用一行文字同步「正在播放 / 已暂停」，并据此触发控制条自动收起。 */
     private fun refreshTvPlaybackStatus() {
         val status=tvPlaybackStatus ?: return
-        val playing=playbackReady && player?.isPlaying==true
-        status.text=if(playing) "正在播放" else "已暂停"
+        status.text=playbackStateLabel(player)
     }
     private fun showTvDanmakuMenu(anchor: TextView) {
         val on=library.danmaku
@@ -6123,6 +6290,8 @@ class MainActivity: Activity() {
     private fun showEpisodePanel(anchor: View) {
         val data=detail ?: return
         if(episodePanel!=null) return
+        cancelSeekPreview()
+        stopFastForward(refreshUi=false)
         // 手机竖屏播放页按第三方参考实现的交互：选集只弹「数字宫格」底部弹层，不再套 TV 的
         // 侧边面板（那边有跳转集数/上一组等遥控向操作，手机上一没必要二挡画面）。
         if(phonePlayerLayout()) { showPhoneEpisodeSheet(data); return }
@@ -6273,7 +6442,7 @@ class MainActivity: Activity() {
         // 手机竖屏选集弹层同样随播放器一起收掉，否则会浮在详情页上
         phoneEpisodeSheet?.dismiss(); phoneEpisodeSheet=null
         speedDialog?.dismiss(); speedDialog=null
-        main.removeCallbacks(hideHud); main.removeCallbacks(seekRunnable); pendingSeek=null
+        main.removeCallbacks(hideHud); resetPlaybackSeek()
         playerListener?.let { player?.removeListener(it) }; playerListener=null
         video?.let { android.util.Log.w("HongguoTV","Prefetch end ${it.stats()}") }
         video?.pauseReadAhead(cancelReads=true)
@@ -6667,7 +6836,6 @@ class MainActivity: Activity() {
     /** 手机播放页当前剧集信息（PhonePlayer 收藏 / 切集后刷新用）。 */
     val phoneCurrentSeries get() = detail?.series
     /** PhonePlayer 进度条用的总时长（毫秒）；未就绪返回 0。 */
-    val playerDuration get() = player?.duration?.takeIf { it>0 } ?: 0L
     /** 手机播放页 UI 实例（单例复用，控件引用由 render 重建时刷新）。 */
     private var phonePlayer: PhonePlayer?=null
     private val phonePlayerOrCreate get() = phonePlayer ?: PhonePlayer(this,::loadCover).also { phonePlayer=it }
@@ -7540,7 +7708,6 @@ class MainActivity: Activity() {
 
     /** 手机播放控制桥接：由 PhonePlayer 调用，复用既有播放操作。 */
     fun togglePlaybackPhone()=togglePlayback()
-    fun seekToPhone(position: Long)=seekTo(position)
     /** 长按倍速只改当前会话，不写回全局/本剧设置；松手或解锁时恢复这里读到的值。 */
     fun phonePlaybackSpeed(): Float = player?.playbackParameters?.speed ?: effectiveSpeed()
     fun setPhonePlaybackSpeed(speed: Float) {
@@ -7732,14 +7899,18 @@ class MainActivity: Activity() {
         val ui=phonePlayer ?: return
         val p=player
         val failure=phoneFailureText()
-        val playing=p?.isPlaying==true
-        val buffering=(p==null || p.playbackState==Player.STATE_BUFFERING || p.playbackState==Player.STATE_IDLE || !playbackReady) && failure==null
-        val duration=p?.duration?.coerceAtLeast(0) ?: 0L
-        val position=pendingSeek ?: p?.currentPosition ?: 0L
+        val playRequested=playbackRequested()
+        val buffering=(seekInProgress || (playRequested && (p==null || p.playbackState==Player.STATE_BUFFERING ||
+            p.playbackState==Player.STATE_IDLE || !playbackReady))) && failure==null
+        val duration=if (playbackReady) p?.duration?.coerceAtLeast(0) ?: 0L else 0L
+        val position=pendingSeek ?: currentPosition()
         ui.refresh(
-            playing=playing,
+            playRequested=playRequested,
             position=position,
             duration=duration,
+            bufferedProgress=seekBarProgress(p?.bufferedPosition ?: 0L,duration),
+            seekable=seekablePlayer()!=null,
+            seeking=seekInProgress,
             bufferingNow=buffering,
             error=failure,
             speed=com.hongguotv.core.PlaybackSpeed.label(p?.playbackParameters?.speed ?: effectiveSpeed()))
@@ -8152,7 +8323,13 @@ class MainActivity: Activity() {
         }
         if(screen=="player") {
             val key=event.keyCode
-            if(key==KeyEvent.KEYCODE_BACK) { if(event.action==KeyEvent.ACTION_UP) goBack(); return true }
+            if(key==KeyEvent.KEYCODE_BACK) {
+                if(event.action==KeyEvent.ACTION_UP) {
+                    if (pendingSeek!=null || touchSeekBar!=null) { cancelSeekPreview(); refreshAfterSeek() }
+                    else goBack()
+                }
+                return true
+            }
             // TV 菜单键固定打开/收起底部操作菜单，不受旧版自定义菜单键设置影响。
             if(key==KeyEvent.KEYCODE_MENU && !phonePlayerLayout()) {
                 if(event.action==KeyEvent.ACTION_DOWN && event.repeatCount==0 && !playError) {
@@ -8182,25 +8359,22 @@ class MainActivity: Activity() {
                 if((key==KeyEvent.KEYCODE_DPAD_CENTER || key==KeyEvent.KEYCODE_ENTER) && event.action==KeyEvent.ACTION_DOWN && event.repeatCount==0) stopAutoRecoveryAndShowPanel()
                 return true
             }
-            if(key in listOf(KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE,KeyEvent.KEYCODE_MEDIA_PLAY,KeyEvent.KEYCODE_MEDIA_PAUSE,KeyEvent.KEYCODE_MEDIA_NEXT,KeyEvent.KEYCODE_MEDIA_PREVIOUS,KeyEvent.KEYCODE_MEDIA_STOP,KeyEvent.KEYCODE_MEDIA_FAST_FORWARD,KeyEvent.KEYCODE_MEDIA_REWIND)) {
+            if (key==remoteSeekKey || key==KeyEvent.KEYCODE_MEDIA_FAST_FORWARD || key==KeyEvent.KEYCODE_MEDIA_REWIND ||
+                (!panel && (key==KeyEvent.KEYCODE_DPAD_LEFT || key==KeyEvent.KEYCODE_DPAD_RIGHT))) return handleRemoteSeek(event)
+            if(key in listOf(KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE,KeyEvent.KEYCODE_MEDIA_PLAY,KeyEvent.KEYCODE_MEDIA_PAUSE,KeyEvent.KEYCODE_MEDIA_NEXT,KeyEvent.KEYCODE_MEDIA_PREVIOUS,KeyEvent.KEYCODE_MEDIA_STOP)) {
                 if(event.action==KeyEvent.ACTION_DOWN && event.repeatCount==0) when(key) {
                     KeyEvent.KEYCODE_MEDIA_PLAY -> requestPlayback(true)
                     KeyEvent.KEYCODE_MEDIA_PAUSE -> requestPlayback(false)
                     KeyEvent.KEYCODE_MEDIA_NEXT -> skipEpisode(1)
                     KeyEvent.KEYCODE_MEDIA_PREVIOUS -> skipEpisode(-1)
                     KeyEvent.KEYCODE_MEDIA_STOP -> returnToDetail()
-                    KeyEvent.KEYCODE_MEDIA_FAST_FORWARD -> seek(1,0)
-                    KeyEvent.KEYCODE_MEDIA_REWIND -> seek(-1,0)
                     else -> togglePlayback()
                 }
                 return true
             }
             if(!panel) {
-                if(key in listOf(KeyEvent.KEYCODE_DPAD_LEFT,KeyEvent.KEYCODE_DPAD_RIGHT,KeyEvent.KEYCODE_DPAD_CENTER,KeyEvent.KEYCODE_ENTER,KeyEvent.KEYCODE_DPAD_UP,KeyEvent.KEYCODE_DPAD_DOWN)) {
-                    if(key==KeyEvent.KEYCODE_DPAD_RIGHT && event.action==KeyEvent.ACTION_UP) { stopFastForward(); return true }
+                if(key in listOf(KeyEvent.KEYCODE_DPAD_CENTER,KeyEvent.KEYCODE_ENTER,KeyEvent.KEYCODE_DPAD_UP,KeyEvent.KEYCODE_DPAD_DOWN)) {
                     if(event.action==KeyEvent.ACTION_DOWN) when(key) {
-                        KeyEvent.KEYCODE_DPAD_LEFT -> seek(-1,event.repeatCount)
-                        KeyEvent.KEYCODE_DPAD_RIGHT -> if(event.repeatCount==0) seek(1,0) else startFastForward()
                         KeyEvent.KEYCODE_DPAD_CENTER,KeyEvent.KEYCODE_ENTER -> if(event.repeatCount==0) togglePlayback()
                         KeyEvent.KEYCODE_DPAD_DOWN -> if(event.repeatCount==0) {
                             if(!phonePlayerLayout()) showPanel()
@@ -8354,6 +8528,7 @@ class MainActivity: Activity() {
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         if(!activityInitialized) { super.onWindowFocusChanged(hasFocus); return }
         super.onWindowFocusChanged(hasFocus)
+        if (!hasFocus) { cancelSeekPreview(); stopFastForward(refreshUi=false) }
         homePlayback?.setActive(foreground && hasFocus && screen=="catalog" && tab==0 && !phoneLayout())
         // 手机设置页的取值都改在独立弹窗里：弹窗关闭、窗口重新拿到焦点时刷新一遍右侧文案，
         // 比在每个弹窗回调里各挂一次可靠（弹窗是别的窗口，不会重建主窗口）
@@ -8368,6 +8543,8 @@ class MainActivity: Activity() {
         tvVideoFrameWaitStartedAt=0L
         homePlayback?.setActive(false)
         main.removeCallbacks(heartbeatRunnable)
+        cancelSeekPreview()
+        stopFastForward(refreshUi=false)
         foreground=false; main.removeCallbacks(tick); cancelRecovery(); cancelPrefetch(); mediaSession.deactivate()
         sleepTimer.cancel(); favoriteMonitor.stop(); detailAutoplay=false; requestedAutoplay=false; pausedForLifecycle=true
         player?.pause(); saveProgress(); library.flush()
@@ -8409,6 +8586,7 @@ class MainActivity: Activity() {
         if(memoryPressure) {
             val severe=level==android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL || level>=android.content.ComponentCallbacks2.TRIM_MEMORY_MODERATE
             pausePrefetchForMemory(if(severe) 120_000L else 60_000L)
+            seekPreview?.pauseNetwork()
         }
     }
     override fun onDestroy() {
@@ -8429,6 +8607,7 @@ class MainActivity: Activity() {
         phoneFullscreenPlayback=false; phonePlayerRenderedFullscreen=false
         if(networkRegistered) connectivity.unregisterNetworkCallback(networkCallback)
         favoriteMonitor.destroy(); tvTools.destroy(); saveProgress(); releasePlayer(); accountManager.destroy(); library.close()
+        seekPreview?.close(); seekPreview=null
         artwork.close(); releaseCatalogViews(); mediaSession.release(); main.removeCallbacksAndMessages(null)
         cancelSearchSuggestions(); suggestIo.shutdownNow(); pageIo.shutdownNow(); io.shutdownNow(); playbackCache?.close(); playbackCache=null; episodeDiskCache?.close(); episodeDiskCache=null
         Thread({ repository.http.dispatcher.cancelAll(); repository.http.connectionPool.evictAll(); repository.http.dispatcher.executorService.shutdown() },"hongguotv-network-cleanup").start()
