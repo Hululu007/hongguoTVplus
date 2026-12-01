@@ -8,6 +8,7 @@ import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.os.Build
 import android.os.Handler
+import android.os.SystemClock
 import android.util.LruCache
 import android.view.Gravity
 import android.view.View
@@ -21,9 +22,10 @@ import com.hongguotv.core.EpisodeDiskCache
 import com.hongguotv.core.RemoteVideo
 import com.hongguotv.core.RequestScope
 import java.util.concurrent.Executors
+import kotlin.math.abs
 import kotlin.math.roundToInt
 
-/** 只给当前定位目标显示画面。抽帧占用独立线程，时间提示始终在主线程立即更新。 */
+/** 拖动时先显示距离目标最近的缓存帧，新的抽帧结果返回后继续刷新。 */
 @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
 internal class PlaybackSeekPreview(private val root: FrameLayout, private val main: Handler) {
     private data class Target(
@@ -32,15 +34,20 @@ internal class PlaybackSeekPreview(private val root: FrameLayout, private val ma
         val allowServer: Boolean,
         val allowNetwork: Boolean,
     )
+    private data class FrameRequest(val target: Target, val scope: RequestScope, val warming: Boolean) {
+        val usesNetwork: Boolean get() = target.allowServer || target.allowNetwork
+    }
+
     private val worker = Executors.newSingleThreadExecutor()
-    private val frames = LruCache<Long, Bitmap>(12)
+    private val frames = LruCache<Long, Bitmap>(16)
     private var video: RemoteVideo? = null
     private var target: Target? = null
     private var anchor: View? = null
     private var anchorRatio = 0f
-    private var active: RequestScope? = null
-    private var networkActive = false
+    private var active: FrameRequest? = null
     private var attempted: Target? = null
+    private var lastRequestAt: Long? = null
+    private val warmedBuckets = mutableSetOf<Long>()
     private var closed = false
     private var scheduled = false
     private var shownFrame: Bitmap? = null
@@ -73,12 +80,40 @@ internal class PlaybackSeekPreview(private val root: FrameLayout, private val ma
         video = source
         this.anchor = anchor
         anchorRatio = ratio
-        val interval = if (source?.isLocal == true) 1_000L else 2_000L
-        target = Target(position / interval * interval, disk, allowServer, allowNetwork)
+        val next = Target(framePosition(position, source), disk, allowServer, allowNetwork)
+        val changedPosition = target?.position != next.position
+        target = next
         if (label.text != text) label.text = text
         if (card.parent !== root) root.addView(card, FrameLayout.LayoutParams(-2, -2, Gravity.TOP or Gravity.LEFT))
-        displayFrame(target?.let { frames.get(it.position) })
+        if (changedPosition) refreshFrame(next.position) else placeCard()
+        val request = active
+        if (request?.warming == true && request.usesNetwork && abs(request.target.position - next.position) > 2_000L) {
+            request.scope.cancel()
+        }
         schedule()
+    }
+
+    /** 播放稳定后先缓存少量附近帧，让首次拖动也有可用图片。 */
+    fun warm(source: RemoteVideo, position: Long, disk: EpisodeDiskCache?) {
+        if (closed || target != null || active != null || scheduled || !supportsFrames(source)) return
+        if (video !== source) reset()
+        video = source
+        val maxBuckets = if (source.isLocal) 6 else 3
+        val framePosition = framePosition(position, source)
+        if (warmedBuckets.size >= maxBuckets || frames.get(framePosition) != null || !warmedBuckets.add(position / 10_000L)) return
+        val next = Target(framePosition, disk, allowServer = !source.isLocal, allowNetwork = false)
+        startRequest(source, next, warming = true)
+    }
+
+    private fun framePosition(position: Long, source: RemoteVideo?): Long {
+        val interval = if (source?.isLocal == true) 1_000L else 2_000L
+        return position / interval * interval
+    }
+
+    private fun refreshFrame(position: Long) {
+        val frame = frames.get(position) ?: frames.snapshot().keys
+            .minByOrNull { abs(it - position) }?.let { frames.get(it) }
+        displayFrame(frame)
     }
 
     private fun displayFrame(bitmap: Bitmap?) {
@@ -100,35 +135,43 @@ internal class PlaybackSeekPreview(private val root: FrameLayout, private val ma
         card.translationY = (anchorLocation[1] - rootLocation[1] - card.height - dp(6)).coerceAtLeast(0).toFloat()
     }
 
+    private fun supportsFrames(source: RemoteVideo) = source.isLocal || Build.VERSION.SDK_INT >= 23
+
     private fun schedule() {
         val next = target ?: return
         val source = video ?: return
         if (closed || scheduled || active != null || next == attempted || frames.get(next.position) != null) return
-        if (!source.isLocal && Build.VERSION.SDK_INT < 23) return
+        if (!supportsFrames(source)) return
+        val interval = if (source.isLocal) 90L else 250L
+        val elapsed = lastRequestAt?.let { SystemClock.uptimeMillis() - it } ?: interval
         scheduled = true
-        main.postDelayed(extract, if (source.isLocal) 75L else 120L)
+        // 从上次请求开始限速。持续拖动时，新位置直接替换待请求目标，计时照常推进。
+        main.postDelayed(extract, (interval - elapsed).coerceAtLeast(0L))
     }
 
     private fun extractLatest() {
         val source = video ?: return
         val next = target ?: return
-        if (closed || next == attempted || frames.get(next.position) != null) return
-        val scope = RequestScope(timeoutMillis = 5_500L)
-        active = scope
-        networkActive = (next.allowServer || next.allowNetwork) && !source.isLocal
+        if (closed || active != null || next == attempted || frames.get(next.position) != null) return
         attempted = next
+        startRequest(source, next, warming = false)
+    }
+
+    private fun startRequest(source: RemoteVideo, next: Target, warming: Boolean) {
+        val request = FrameRequest(next, RequestScope(timeoutMillis = if (warming) 1_800L else 5_500L), warming)
+        active = request
+        lastRequestAt = SystemClock.uptimeMillis()
         worker.execute {
-            val result = runCatching { extractFrame(source, next, scope) }
+            val result = runCatching { extractFrame(source, next, request.scope) }
             val frame = result.getOrNull()
             main.post {
                 active = null
-                networkActive = false
-                if (!scope.isCancelled && !closed && video === source) {
+                if (!request.scope.isCancelled && !closed && video === source) {
                     if (frame != null) {
                         frames.put(next.position, frame)
-                        if (target?.position == next.position) displayFrame(frame)
-                    } else {
-                        val now = android.os.SystemClock.elapsedRealtime()
+                        target?.let { refreshFrame(it.position) }
+                    } else if (!warming) {
+                        val now = SystemClock.elapsedRealtime()
                         if (now - lastFailureLoggedAt >= 5_000L) {
                             lastFailureLoggedAt = now
                             val kind = if (source.isLocal) "离线" else "在线"
@@ -176,12 +219,12 @@ internal class PlaybackSeekPreview(private val root: FrameLayout, private val ma
     /** 网络缓冲开始时取消正在读取的在线预览，下一次仍可尝试从缓存出图。 */
     fun pauseNetwork() {
         target = target?.copy(allowServer = false, allowNetwork = false)
-        if (networkActive) active?.cancel()
+        active?.takeIf { it.usesNetwork }?.scope?.cancel()
     }
 
     fun hide() {
         target = null; anchor = null; attempted = null
-        active?.cancel()
+        active?.scope?.cancel()
         main.removeCallbacks(extract); scheduled = false
         root.removeView(card)
         displayFrame(null)
@@ -190,6 +233,8 @@ internal class PlaybackSeekPreview(private val root: FrameLayout, private val ma
     fun reset() {
         hide()
         video = null
+        lastRequestAt = null
+        warmedBuckets.clear()
         frames.evictAll()
     }
 

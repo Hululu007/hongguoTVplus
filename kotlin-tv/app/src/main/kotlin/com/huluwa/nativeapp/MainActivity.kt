@@ -628,6 +628,7 @@ class MainActivity: Activity() {
                 danmakuLoader?.let { loader -> if(player?.isPlaying==true) { val position=currentPosition(); io.execute { runCatching { loader.loadUpTo(position) } } } }
                 checkTvVideoFirstFrame()
                 maybePrefetch()
+                warmSeekPreview()
                 val p=player; val data=detail
                 if(p!=null && data!=null && playbackReady && !playError && outroSkipSeconds>0 && !outroTriggered && p.isPlaying) {
                     val remaining=p.duration-p.currentPosition
@@ -5353,6 +5354,17 @@ class MainActivity: Activity() {
             }
         }
         bar.onScrollStep=::stepPlayback
+    }
+
+    private fun warmSeekPreview() {
+        if (!playbackFirstFrameRendered || seekInProgress || touchSeekBar!=null || pendingSeek!=null) return
+        val source=video ?: return
+        val p=seekablePlayer() ?: return
+        if (p.playbackState!=Player.STATE_READY || !p.isPlaying || !prefetchMemoryReady()) return
+        if (!source.isLocal && (Build.VERSION.SDK_INT<23 ||
+            (p.bufferedPercentage<100 && p.bufferedPosition-p.currentPosition<3_000L*p.playbackParameters.speed))) return
+        val preview=seekPreview ?: PlaybackSeekPreview(root,main).also { seekPreview=it }
+        preview.warm(source,p.currentPosition,episodeDiskCache)
     }
 
     private fun showSeekPreview(bar: PlaybackSeekBar,target: Long,p: ExoPlayer) {
