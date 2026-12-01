@@ -3630,11 +3630,14 @@ class MainActivity: Activity() {
     private fun cachedSeriesDetail(series: Series): Detail? = if(library.favorite(series.id) || series.release!=null) null
         else repository.cachedDetail(series.id)?.takeIf { it.episodes.isNotEmpty() }
 
-    /** 在主线程固定官方作品类型，预约仅请求单部预告详情。 */
+    /** 在主线程固定本机预约状态和作品类型。 */
     private fun seriesDetailRequest(series: Series): () -> Detail {
         val saved=library.favorites().firstOrNull { it.id==series.id } ?: series
-        val reservation=saved.upcoming
-        return { if(reservation) repository.reservationDetail(saved) else repository.seriesDetail(saved.id,refresh=true) }
+        val reserved=library.reserved(saved.id)
+        return {
+            if(saved.upcoming) repository.reservationDetailForDisplay(saved,reserved)
+            else repository.seriesDetail(saved.id,refresh=true)
+        }
     }
 
     /** 日历排期随 Series 存入收藏与导航现场，重开详情时也能展示。 */
@@ -3642,7 +3645,7 @@ class MainActivity: Activity() {
         val saved=library.favorites().firstOrNull { it.id==series.id }
         if(saved!=null && !saved.upcoming && (library.favoriteUpdate(series.id)?.total ?: 0)>0) return null
         val cached=library.cachedSeasons(series.id)?.items?.firstOrNull { it.id==series.id }
-        val candidate=cached ?: saved?.takeIf { it.upcoming }
+        val candidate=saved?.takeIf { it.upcoming } ?: cached
             ?: phoneNewReleasePages.values.asSequence().flatMap { it.items.asSequence() }
                 .firstOrNull { it.series.id==series.id && !it.online }?.series ?: series
         if(!candidate.upcoming) return null
@@ -3668,8 +3671,12 @@ class MainActivity: Activity() {
         return data.copy(social=current.copy(rating=cached.rating,ratingCount=cached.ratingCount))
     }
 
-    private fun withCachedSeasons(data: Detail): Detail = library.cachedSeasons(data.series.id)
-        ?.let { withCachedRating(withSeasonRows(data,it.items)) } ?: withCachedRating(data)
+    private fun withCachedSeasons(data: Detail): Detail {
+        val cached=library.cachedSeasons(data.series.id)
+        if(cached==null && data.sameName.isEmpty()) return withCachedRating(data)
+        val rows=SeasonSnapshot.merge(data.sameName,cached?.items.orEmpty()+data.series,library.favorites())
+        return withCachedRating(withSeasonRows(data,rows))
+    }
 
     private fun withReleaseSchedule(data: Detail, scheduled: Series?): Detail =
         if(data.episodes.isEmpty() && data.series.release?.isSpecified!=true && scheduled?.release!=null)
@@ -3747,39 +3754,43 @@ class MainActivity: Activity() {
         if(initial!=data && screen=="detail") render(initial)
         val ticket=generation
         val scope=RequestScope(); detailExtrasScope=scope
+        val reserved=library.reserved(data.series.id)
         fun active()=!isDestroyed && generation==ticket && !scope.isCancelled && detailExtrasScope===scope &&
             (screen=="detail" || screen=="player") && detail?.series?.id==data.series.id
         detailExtrasJob=io.submit {
             val result=runCatching { scope.run {
                 if(initial.episodes.isEmpty() && initial.series.upcoming) {
-                    val primary=repository.reservationDetail(initial.series)
+                    val primary=runCatching { repository.reservationDetailForDisplay(initial.series,reserved) }.getOrNull()
                     scope.ensureActive()
-                    main.post {
-                        if(!active()) return@post
-                        val current=detail ?: return@post
-                        val updated=withCachedSeasons(withReleaseSchedule(primary.copy(
-                            related=current.related,sameName=current.sameName,seasonsLoaded=current.seasonsLoaded),current.series))
-                        library.observeFavoriteDetail(updated,acknowledge=true)
-                        detail=updated; pendingDetail=updated.series
-                        if(updated.episodes.isNotEmpty()) {
-                            val progress=library.progress(updated.series.id)
-                            episodeIndex=ResumePlayback.target(updated.episodes,progress?.episodeId,progress?.position ?: 0,progress?.completed==true).index
-                            group=episodeIndex/20
-                            if(phoneLayout()) {
-                                if(!portraitDetail.updateSeason(root,updated)) renderPhoneDetail(updated)
-                            } else showDetail(false)
-                            prefetchDetailWindow(episodeIndex)
-                        } else if(updated!=current) render(updated)
+                    if(primary!=null) {
+                        main.post {
+                            if(!active()) return@post
+                            val current=detail ?: return@post
+                            val loaded=withReleaseSchedule(primary.copy(related=current.related,
+                                sameName=SeasonSnapshot.merge(current.sameName,primary.sameName)),current.series)
+                            library.observeFavoriteDetail(loaded,acknowledge=true,originalId=data.series.id)
+                            val updated=withCachedSeasons(loaded)
+                            detail=updated; pendingDetail=updated.series
+                            if(updated.episodes.isNotEmpty()) {
+                                playbackAlgorithms.beginPlayback(updated.series.id)
+                                val progress=library.progress(updated.series.id)
+                                episodeIndex=ResumePlayback.target(updated.episodes,progress?.episodeId,progress?.position ?: 0,progress?.completed==true).index
+                                group=episodeIndex/20
+                                if(phoneLayout()) {
+                                    if(!portraitDetail.updateSeason(root,updated)) renderPhoneDetail(updated)
+                                } else showDetail(false)
+                                prefetchDetailWindow(episodeIndex)
+                            } else if(updated!=current) render(updated)
+                        }
+                        // 正式分集展示后，由新详情接手辅助请求。
+                        if(primary.episodes.isNotEmpty()) return@run primary
                     }
-                    // 正式分集展示后由新的页面请求补齐辅助信息，避免两套请求竞争。
-                    if(primary.episodes.isNotEmpty()) return@run primary
                 }
                 repository.detail(data.series.id,refreshSeasons=true,onSeasons={ rows ->
                     main.post {
                         if(!active()) return@post
-                        library.cacheSeasons(data.series.id,rows)
                         val current=detail ?: return@post
-                        val updated=withSeasonRows(current,rows)
+                        val updated=withSeasonRows(current,library.cacheSeasons(current.series,rows))
                         detail=updated
                         if(screen=="detail" && updated!=current) render(updated)
                     }
@@ -3788,7 +3799,7 @@ class MainActivity: Activity() {
             main.post {
                 // 即使页面已经离开，也把刚取回的评分落入本机，下一次进入可直接展示。
                 if(result!=null && RatingSnapshot.validRating(result.social.rating)) {
-                    library.cacheRating(data.series.id,result.social.rating,result.social.ratingCount)
+                    library.cacheRating(result.series.id,result.social.rating,result.social.ratingCount)
                 }
                 if(!active()) return@post
                 detailExtrasScope=null; detailExtrasJob=null

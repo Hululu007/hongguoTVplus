@@ -773,6 +773,20 @@ open class ContentRepository(
         }
     }
 
+    /** 已到排期的本机预约先确认正式分集，查不到时继续展示预告。 */
+    fun reservationDetailForDisplay(series: Series, reserved: Boolean): Detail {
+        val checkPublished = reserved && series.release?.isPending(clock()) != true
+        if (checkPublished) {
+            try {
+                val updated = reservationUpdate(series)
+                if (updated.episodes.isNotEmpty()) return updated
+            } catch (_: IOException) {
+                RequestScope.current()?.ensureActive()
+            }
+        }
+        return reservationDetail(series, refresh = checkPublished)
+    }
+
     /** 本机预约只读查新：先查原编号，再从公开系列和搜索中关联正式作品。 */
     fun reservationUpdate(series: Series): Detail {
         require(SeasonSnapshot.validId(series.id))
@@ -799,10 +813,12 @@ open class ContentRepository(
                     return read { seriesDetail(candidate.id, refresh = true) }
                         ?.takeIf { it.episodes.isNotEmpty() && ReservationMatch.matches(series, it.series) }
                 }
-                val seasons = read { planSeasons(series.id) }
-                resolve(seasons.orEmpty())?.let { return@run it }
+                val seasons = read { planSeasons(series.id) }.orEmpty()
+                fun withKnownSeasons(detail: Detail): Detail = detail.copy(
+                    sameName = SeasonSnapshot.ordered(seasons.filter { it.id != series.id && it.id != detail.series.id }))
+                resolve(seasons)?.let { return@run withKnownSeasons(it) }
                 val found = read { search(series.title, refresh = true).items }
-                resolve(seasons.orEmpty() + found.orEmpty())?.let { return@run it }
+                resolve(seasons + found.orEmpty())?.let { return@run withKnownSeasons(it) }
                 // 某条查询失败时保留失败状态，不能把未查完整的结果记作成功并长时间跳过。
                 failure?.let { throw IOException("预约更新未查完整，请稍后重试", it) }
                 original ?: throw IOException("预约更新暂不可用，请稍后重试")

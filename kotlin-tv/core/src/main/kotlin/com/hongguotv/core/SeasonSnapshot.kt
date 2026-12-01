@@ -4,7 +4,7 @@ package com.hongguotv.core
 import org.json.JSONArray
 import org.json.JSONObject
 
-/** 一个系列共用一份完整分季列表，包含当前季及尚未上线作品的排期。 */
+/** 一个系列共用一份分季快照，包含当前季及尚未上线作品的排期。 */
 data class CachedSeasons(val sourceId: String, val items: List<Series>, val savedAt: Long)
 
 object SeasonSnapshot {
@@ -20,6 +20,42 @@ object SeasonSnapshot {
     fun ordered(items: Collection<Series>): List<Series> = items.distinctBy { it.id }.sortedWith(
         compareBy<Series> { seriesSeasonNumber(it).let { number -> if (number == Int.MAX_VALUE) 1 else number } }
             .thenBy { it.id })
+
+    /** 各季接口可能只返回部分条目，合并同系列的已知季，并用收藏恢复旧版丢失的季。 */
+    fun merge(known: List<Series>, incoming: List<Series>, favorites: List<Series> = emptyList()): List<Series> {
+        val rows = linkedMapOf<String, Series>()
+        for (item in known + incoming) {
+            val previous = rows[item.id]
+            if (previous?.upcoming == false && item.upcoming) continue
+            rows[item.id] = if (previous != null && item.seasonIndex == 0) {
+                item.copy(seasonIndex = previous.seasonIndex)
+            } else item
+        }
+        for (saved in favorites) {
+            val current = rows[saved.id] ?: continue
+            if (current.upcoming && !saved.upcoming) {
+                rows[saved.id] = saved.copy(seasonIndex = saved.seasonIndex.takeIf { it > 0 } ?: current.seasonIndex)
+            }
+        }
+        fun slot(item: Series) = ReservationMatch.familyName(item) to
+            seriesSeasonNumber(item).let { if (it == Int.MAX_VALUE) 1 else it }
+        val occupied = rows.values.groupBy(::slot)
+        val established = occupied.keys.groupingBy { it.first }.eachCount().filterValues { it > 1 }.keys - ""
+        // 至少有两季能对上，才用季号明确、身份唯一的收藏或预约补缺。
+        if (established.isNotEmpty()) {
+            val candidates = favorites.filter { it.id !in rows && seriesSeasonNumber(it) != Int.MAX_VALUE }
+                .groupBy(::slot)
+            for ((season, saved) in candidates) {
+                val item = saved.singleOrNull() ?: continue
+                if (season.first !in established) continue
+                val previous = occupied[season].orEmpty()
+                if (previous.isEmpty() || (!item.upcoming && previous.all { it.upcoming } &&
+                        previous.any { ReservationMatch.matches(it, item) })) rows[item.id] = item
+            }
+        }
+        val published = rows.values.filterNot { it.upcoming }
+        return ordered(rows.values.filterNot { it.upcoming && ReservationMatch.select(it, published) != null })
+    }
 
     fun retain(items: List<Series>) = items.filter { validId(it.id) && it.title.isNotBlank() }
         .distinctBy { it.id }.take(MAX_ITEMS).map { item ->

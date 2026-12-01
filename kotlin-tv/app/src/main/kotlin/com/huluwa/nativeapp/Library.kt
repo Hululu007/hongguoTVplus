@@ -284,7 +284,17 @@ class Library(context: Context) {
         if (state().observeFavorite(id, count, now, acknowledge, newSeason)) persist("favoriteUpdates")
     }
     fun observeFavoriteDetail(detail: Detail, now: Long = System.currentTimeMillis(), acknowledge: Boolean = false, originalId: String = detail.series.id) {
-        if (state().observeFavoriteDetail(detail, now, acknowledge, originalId)) persist("favorites", "favoriteUpdates", "favoriteGroups", "reservations")
+        val library = state()
+        val previousReservations = library.reservations()
+        if (!library.observeFavoriteDetail(detail, now, acknowledge, originalId)) return
+        persist("favorites", "favoriteUpdates", "favoriteGroups", "reservations")
+        if (detail.episodes.isEmpty()) return
+        val saved = library.favorites().firstOrNull { it.id == detail.series.id } ?: return
+        // 换号时把正式作品接回原系列，后台查新或直接打开正式作品都走这里。
+        val replacedId = (previousReservations - library.reservations()).firstOrNull { !library.favorite(it) }
+        if (cachedSeasons(replacedId ?: saved.id) != null || detail.sameName.isNotEmpty()) {
+            cacheSeasons(saved, detail.sameName, replacedId)
+        }
     }
     fun cachedHome(type: ContentType): CatalogPage? {
         state()
@@ -441,16 +451,19 @@ class Library(context: Context) {
             .filter { it.sourceId == id || it.items.any { item -> item.id == id } }.maxByOrNull { it.savedAt }
     }
 
-    /** 只在接口成功时替换整个系列，空列表也可覆盖；磁盘序列化由后台写队列处理。 */
-    fun cacheSeasons(sourceId: String, items: List<Series>) {
-        state()
-        if (!SeasonSnapshot.validId(sourceId)) return
+    /** 分季接口只返回部分内容时，沿用相交快照中的其他季。 */
+    fun cacheSeasons(series: Series, items: List<Series>, replacedId: String? = null): List<Series> {
+        val sourceId = series.id
+        if (!SeasonSnapshot.validId(sourceId)) return items
         val now = System.currentTimeMillis()
-        val retained = SeasonSnapshot.retain(items)
-        val ids = retained.map { it.id }.toSet() + sourceId
-        val superseded = seasonCaches.filter { (key, cached) ->
-            key in ids || cached.items.any { it.id in ids } || now - cached.savedAt !in 0..SeasonSnapshot.MAX_AGE
-        }.keys.toList()
+        val incoming = items.filter { it.id != replacedId } + series
+        val ids = incoming.map { it.id }.toSet() + listOfNotNull(sourceId, replacedId)
+        val active = seasonCaches.values.filter { now - it.savedAt in 0..SeasonSnapshot.MAX_AGE }
+        val overlapping = active.filter { it.sourceId in ids || it.items.any { item -> item.id in ids } }
+        val known = overlapping.sortedBy { it.savedAt }.flatMap { it.items }.filter { it.id != replacedId }
+        val retained = SeasonSnapshot.retain(SeasonSnapshot.merge(known, incoming, favorites()))
+        if (overlapping.isEmpty() && retained.size < 2) return retained
+        val superseded = (overlapping.map { it.sourceId } + (seasonCaches.keys - active.map { it.sourceId }.toSet())).distinct()
         val batch = linkedMapOf<String, () -> Any?>()
         superseded.forEach { key ->
             seasonCaches.remove(key)
@@ -465,6 +478,7 @@ class Library(context: Context) {
             batch[SEASON_CACHE_PREFIX + cached.sourceId] = { null }
         }
         homeWrites.submit(batch)
+        return retained
     }
 
     /** 评分只按剧集 ID 保存；读取不做过期判断，保证断网和冷启动时仍能立即显示。 */

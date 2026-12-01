@@ -17,6 +17,7 @@ class ReservationUpdateTest {
     private val title = "全球死考：刚下刑场你让我去考试三季"
     private val source = Series("100", title, "https://p3.example.com/poster.jpg", release = ReleaseSchedule(), contentType = 1007)
     private val detailPath = "/novel/player/multi_video_detail/v1/"
+    private val previewPath = "/novel/player/video_detail/v1/"
     private val planPath = "/reading/bookapi/plan/v1/"
     private val searchPath = "/reading/bookapi/search/tab/v"
 
@@ -24,7 +25,7 @@ class ReservationUpdateTest {
         OkHttpClient.Builder().addInterceptor { chain ->
             val request = chain.request()
             // 全部请求都必须是内容读取，不允许借查新提交预约、取消或账号同步。
-            assertTrue(request.url.encodedPath in listOf(detailPath, planPath, searchPath))
+            assertTrue(request.url.encodedPath in listOf(detailPath, previewPath, planPath, searchPath))
             Response.Builder().request(request).protocol(Protocol.HTTP_1_1).code(200)
                 .message("OK").body(answer(request).toResponseBody()).build()
         }.build(), signer = FakeSigner())
@@ -70,6 +71,33 @@ class ReservationUpdateTest {
         assertTrue(state.observeFavoriteDetail(result, 1, originalId = source.id))
         assertTrue(state.reserved("200"))
         assertTrue(state.availableFavorites().isEmpty())
+    }
+
+    @Test fun `进入到期预约时显示正式分集并携带原系列`() {
+        val repo = repository { request -> when (request.url.encodedPath) {
+            detailPath -> if (id(request) == source.id) throw IOException("旧预告已失效") else video("200", listOf("901"))
+            planPath -> plan(card("300", title.removeSuffix("三季")), card("400", title.replace("三季", "二季")), card())
+            else -> throw AssertionError("已定位正式分集")
+        } }
+        val result = repo.reservationDetailForDisplay(source, reserved = true)
+        assertEquals("200", result.series.id)
+        assertEquals(listOf("901"), result.episodes)
+        assertEquals(listOf("300", "400"), result.sameName.map { it.id })
+        val state = LibraryIndex(LibraryData(listOf(source), emptyList(), emptySet(), emptyList(), LibrarySettings()))
+        assertTrue(state.observeFavoriteDetail(result, 1, acknowledge = true, originalId = source.id))
+        assertEquals(listOf("200"), state.availableFavorites().map { it.id })
+    }
+
+    @Test fun `未来排期继续使用单部预告详情`() {
+        val repo = repository { request ->
+            assertEquals(previewPath, request.url.encodedPath)
+            val preview = JSONObject(video(source.id)).getJSONObject("data").getJSONObject(source.id)
+            JSONObject().put("data", preview).toString()
+        }
+        val scheduled = source.copy(release = ReleaseSchedule(publishAt = Long.MAX_VALUE))
+        val result = repo.reservationDetailForDisplay(scheduled, reserved = true)
+        assertTrue(result.series.upcoming)
+        assertTrue(result.episodes.isEmpty())
     }
 
     @Test fun `预告仍无分集时后台搜索正式编号并确认分集`() {

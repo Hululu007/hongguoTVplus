@@ -22,13 +22,19 @@ internal object ReservationMatch {
 
     private fun cover(value: String) = value.substringBefore('?').substringAfterLast('/').substringBefore('~')
 
+    fun familyName(series: Series): String = key(series.title).name
+
     fun matches(source: Series, candidate: Series): Boolean {
         if (source.title.isBlank() || candidate.title.isBlank()) return false
         val a = key(source.title)
         val b = key(candidate.title)
-        if (a.copy(ordinal = false) != b.copy(ordinal = false)) return false
+        val sourceSeason = source.seasonIndex.takeIf { it > 0 } ?: a.number
+        val candidateSeason = candidate.seasonIndex.takeIf { it > 0 } ?: b.number
+        if (a.name != b.name || sourceSeason != candidateSeason) return false
+        if (a.number != null && b.number != null && a.kind != b.kind) return false
         // 平台可能同时存在「三季」与「第三季」两个版本，跨这种命名必须有同海报佐证。
-        return a.ordinal == b.ordinal || cover(source.cover).let { it.isNotBlank() && it == cover(candidate.cover) }
+        return a.number == null || b.number == null || a.ordinal == b.ordinal ||
+            cover(source.cover).let { it.isNotBlank() && it == cover(candidate.cover) }
     }
 
     fun select(source: Series, candidates: List<Series>): Series? {
