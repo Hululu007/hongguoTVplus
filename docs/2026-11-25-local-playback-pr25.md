@@ -11,7 +11,8 @@ v04.06.04 格式，仅保留头部或修改 field21 无法复现当前 SDK 的�
 - 复用本机注册的匿名身份，查询顺序对齐 `DeviceQueryPairs`，统一追加 `ts`、`_rticket`。
 - 请求体对齐 `PlaybackBody`，只发送 `video_id` 和含 `need_all_video_definition=true`、
   `video_id_type=0`、`video_platform=3` 的 `biz_param`；签名和发送共用原始字节。
-- V5 Medusa 使用 v04.10.03 的信封、设备环境、field21=369、04/05 标志和 F13 分支 12。
+- V5 Medusa 使用 v04.10.03 的信封、模拟器设备环境、field21=369、08/00 标志和 F13 分支 12。
+  服务端已拦截不完整的真机布局（04/05 与 device 块），模拟器布局仍被放行；
   配套生成 Gorgon/Helios，并使用同一份最终查询串、时间戳、请求体补齐真实 Argus/Ladon。
 - 保留 74532 请求、GET 和旧 POST 的失败回退；低清接口的成功记忆不能跳过优先请求。
   合集仍按 PUGC 分组取址，远程算法仍使用各自的签名器。

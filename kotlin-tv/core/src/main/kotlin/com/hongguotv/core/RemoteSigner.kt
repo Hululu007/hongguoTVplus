@@ -196,7 +196,7 @@ open class RemoteSigner(
     ): Pair<String, Map<String, String>> {
         val path = java.net.URI(url).path.orEmpty()
         if (PlaybackSigning.isPlayerPath(path)) {
-            // 对齐 openhongguo PR #25：V5 设备布局、Gorgon 标志与真实 Argus/Ladon 一起发送。
+            // 对齐 openhongguo PR #25：V5 模拟器布局、Gorgon 标志与真实 Argus/Ladon 一起发送。
             val signed = OpenHongguoPlaybackSigning.sign(url, values, body, profile, clock(), random)
             return signed.url to signed.headers
         }

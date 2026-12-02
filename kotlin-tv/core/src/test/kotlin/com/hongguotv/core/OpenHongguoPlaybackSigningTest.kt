@@ -42,7 +42,7 @@ class OpenHongguoPlaybackSigningTest {
         assertEquals(digest("MD5", body).hex().uppercase(), signed.headers["x-ss-stub"])
         assertTrue(signed.headers.getValue("x-argus").length > 64)
         assertTrue(signed.headers.getValue("x-ladon").length > 8)
-        assertEquals("0405", signed.headers.getValue("x-gorgon").substring(8, 12))
+        assertEquals("0800", signed.headers.getValue("x-gorgon").substring(8, 12))
         val prefix = decode64(signed.headers.getValue("x-medusa")).copyOfRange(0, 20)
         for (i in prefix.indices) prefix[i] = (prefix[i].u() xor le32(ts)[i and 3].u()).toByte()
         assertArrayEquals(le32(5) + PlaybackV5Constants.magic, prefix)

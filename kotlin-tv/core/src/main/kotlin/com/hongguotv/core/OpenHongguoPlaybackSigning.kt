@@ -2,25 +2,24 @@
 package com.hongguotv.core
 
 import java.util.Random
-import java.util.concurrent.atomic.AtomicLong
 
 /**
  * openhongguo PR #25 的本地播放签名，移植自 internal/protocol/sign。
  * 来源：https://github.com/beilunyang/openhongguo/pull/25
  *
- * V5 Medusa 使用设备布局、field21=369 和 04/05 标志；Gorgon、Helios 与其配套。
+ * V5 Medusa 使用模拟器布局、field21=369 和 08/00 标志；Gorgon、Helios 与其配套。
+ * 服务端已拦截不完整的真机布局 x-medusa，模拟器布局仍被放行。
  * Argus/Ladon 绑定最终查询串和原始请求体，发送时必须同时保留 Medusa。
  * 既有 74532 专用接口仍由 PlaybackV5Signer 处理，不混用两种请求口径。
  */
 internal object OpenHongguoPlaybackSigning {
     private const val SDK_CODE = 0x040a0300
     private const val UNSET = "!notset!"
-    private val flags = byteArrayOf(4, 5, 0, 0, 0, 0, 0, 0)
+    private val flags = byteArrayOf(8, 0, 0, 0, 0, 0, 0, 0)
     private val launched = System.currentTimeMillis()
     private val processSeed = System.nanoTime() and Long.MAX_VALUE
     private val pid = 3000L + processSeed % 25000L
     private val ppid = 500L + (processSeed / 25000L) % 700L
-    private val counter = AtomicLong(20L + processSeed % 100L)
     private val deviceKeys = listOf(
         "iid", "device_id", "ac", "channel", "aid", "app_name", "cdid", "version_code",
         "version_name", "device_platform", "os", "ssmix", "device_type", "device_brand",
@@ -146,20 +145,19 @@ internal object OpenHongguoPlaybackSigning {
         val keyRandom = entropy.random and Int.MAX_VALUE
         val packedRandom = entropy.packedRandom and Int.MAX_VALUE
         val deviceId = who["device_id"].orEmpty()
-        val version = who["version_name"].orEmpty()
-        val counters = protoSInt(1, counter.incrementAndGet()) + protoSInt(2, 5) +
+        // 模拟器布局使用 SDK 未设置时的占位计数器，进程内不递增。
+        val counters = protoSInt(1, 694367) + protoSInt(2, 694367) +
             protoSInt(3, 694367) + protoSInt(5, 694367)
-        val env = protoSInt(1, (ts.toLong() - launched / 1000L).coerceAtLeast(1L)) +
-            protoString(6, "v04.10.03.04-bugfix") + protoSInt(7, pid) +
+        val env = protoString(6, "v04.10.03.04-bugfix") + protoSInt(7, pid) +
             protoString(8, "xiaomi_8662_64") +
-            protoBytes(12, deviceBlock(who, ts.toLong() * 1000L + messageRandom % 1000)) +
-            protoKey(13, 2) + byteArrayOf(0) + protoString(14, version.ifEmpty { UNSET }) +
+            protoBytes(12, emulatorDeviceBlock(who)) +
+            protoKey(13, 2) + byteArrayOf(0) + protoString(14, UNSET) +
             protoSInt(15, ppid) + protoSInt(18, ts.toLong() + 766353820L) +
             protoSInt(19, ts.toLong() + 16L) + protoSInt(20, ts.toLong() - 1072050540L)
         val message = protoBytes(1, PlaybackV5Constants.magic) + protoSInt(2, 5) +
             protoSInt(3, messageRandom.toLong()) + protoString(4, SIGN_APP_ID) +
             protoString(5, deviceId) + protoString(6, PlaybackV5Constants.license) +
-            protoString(7, version) + protoString(8, "v04.10.03-ml-android") +
+            protoString(8, "v04.10.03-ml-android") +
             protoSInt(9, SDK_CODE.toLong()) + protoBytes(10, flags) + protoSInt(12, ts.toLong()) +
             protoBytes(13, f13) + protoBytes(14, querySm3.copyOf(6)) + protoBytes(15, counters) +
             protoSInt(17, ts.toLong()) + protoString(20, "none") + protoSInt(21, 369) +
@@ -180,31 +178,29 @@ internal object OpenHongguoPlaybackSigning {
         return (prefix + byteArrayOf(keyRandom.toByte(), (keyRandom ushr 8).toByte(), 0, 1) + encrypted).base64()
     }
 
-    /** 同一匿名设备稳定派生安装时间、存储和内存，布局与 SDK medusa_device.go 保持一致。 */
-    private fun deviceBlock(who: Map<String, String>, nowMillis: Long): ByteArray {
-        val hash = digest("SHA-256", ("medusa-device\u0000" + who["device_id"].orEmpty()).toByteArray(Charsets.UTF_8))
-        fun pick(index: Int, modulus: Long) = (hash.i32Le(index * 4).toLong() and 0xffffffffL) % modulus
-        val storage = floatArrayOf(106.83f, 108.57f, 229.36f, 233.91f, 487.62f)[pick(0, 5).toInt()] + pick(1, 400).toFloat() / 1000f
-        val memory = floatArrayOf(5.37f, 7.42f, 11.18f, 15.07f)[pick(2, 4).toInt()] + pick(3, 90).toFloat() / 1000f
-        val freeStorage = storage * (0.25f + pick(5, 500).toFloat() / 1000f)
-        val freeMemory = 0.35f + pick(6, 900).toFloat() / 1000f
-        val day = 86_400_000L
-        val installed = 1795440816000L - day - pick(4, 20L * day)
-        fun text(tag: Int, key: String) = protoString(tag, who[key].orEmpty().ifEmpty { UNSET })
-        return protoSInt(1, 1) + protoString(3, SIGN_APP_ID) + protoString(4, who["device_id"].orEmpty()) +
-            protoString(5, UNSET) + protoString(6, "!noperm!") + protoSInt(7, -888888) +
-            protoSInt(8, -888888) + protoSInt(9, 2) + protoSInt(10, -888888) +
-            protoString(11, UNSET) + protoString(12, "Asia/Shanghai,8") + protoString(13, "zh_CN") +
-            protoSInt(14, 8) + protoFloat(16, storage) + protoFloat(17, freeStorage) +
-            protoFloat(18, memory) + protoFloat(19, freeMemory) + protoFloat(20, storage * 2f) +
-            protoFloat(21, freeStorage * 2f) + text(22, "os_version") + protoSInt(23, 60) +
-            protoSInt(24, 10) + protoSInt(25, installed) + protoSInt(26, launched + 540L) +
-            protoSInt(27, installed) + protoSInt(28, nowMillis) + protoSInt(29, 1) +
-            text(30, "device_type") + text(31, "device_brand") + protoString(32, UNSET) +
-            protoString(33, UNSET) + protoString(34, UNSET) + text(35, "device_brand") +
-            protoString(36, UNSET) + protoSInt(38, 3) + protoSInt(40, launched)
+    /**
+     * 模拟器布局的 device 块：设备信息使用 SDK 的 `!notset!` 占位值，
+     * 不暴露查询串里的真实型号、品牌、系统和版本。
+     */
+    private fun emulatorDeviceBlock(who: Map<String, String>): ByteArray {
+        val out = java.io.ByteArrayOutputStream()
+        out.write(protoSInt(1, 1))
+        out.write(protoString(3, SIGN_APP_ID))
+        out.write(protoString(4, who["device_id"].orEmpty()))
+        for (tag in 5..40) {
+            when {
+                tag == 5 || tag == 6 || (tag >= 11 && tag <= 13) || tag == 15 ||
+                    tag == 22 || (tag >= 30 && tag <= 37) ->
+                    out.write(protoString(tag, UNSET))
+                (tag >= 7 && tag <= 10) || tag == 14 || (tag >= 23 && tag <= 25) ||
+                    tag == 27 || tag == 29 || tag == 38 ->
+                    out.write(protoSInt(tag, -999999))
+                tag >= 16 && tag <= 21 -> out.write(protoFloat(tag, -999999f))
+                tag == 26 || tag == 28 || tag == 40 -> out.write(protoSInt(tag, launched))
+            }
+        }
+        return out.toByteArray()
     }
-
     /** SDK 按 encodeURIComponent 编码，保留 Java URLEncoder 额外转义的符号。 */
     private fun encodeSdkQuery(values: Map<String, String>): String {
         fun component(value: String) = encodePart(value).replace("%21", "!")
