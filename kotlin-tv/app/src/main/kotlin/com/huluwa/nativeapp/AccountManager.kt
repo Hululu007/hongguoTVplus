@@ -144,7 +144,7 @@ private class AccountStore(private val context: Context) {
 /**
  * 账号管理器：登录、云端历史拉取及本机观看进度同步。
  * 本机与云端记录分别保留；开启自动同步后，后台上传实际播放产生的进度。
- * 同步结果以平台回读为准，云端数据不回写本机。
+ * 同步结果以上传接口响应为准，成功后更新云端缓存；云端数据不回写本机。
  */
 class AccountManager(
     private val context: Context,
@@ -263,13 +263,15 @@ class AccountManager(
             progress.position, progress.duration, progress.updatedAt, count)
     }
 
-    /** 这里的进度只能来自平台回读，剧名与封面复用本机已有元数据。 */
-    private fun acceptCloudProgress(rows: List<CloudProgress>) {
-        val known = cloudHistory.associate { it.series.id to it.series }.toMutableMap()
-        if (library.isLoaded) library.history().forEach { known[it.series.id] = it.series }
-        cloudHistory = rows.map { row ->
-            row.copy(series = known[row.series.id] ?: row.series.copy(title = "剧集 ${row.series.id}"))
-        }.distinctBy { it.series.id }.sortedByDescending { it.updatedAt }
+    /** 上传成功后就地更新云端缓存，保留其他记录及已有的较新进度。 */
+    private fun acceptUploadedProgress(rows: List<CloudProgress>) {
+        if (rows.isEmpty()) return
+        val merged = cloudHistory.associateBy { it.series.id }.toMutableMap()
+        rows.forEach { row ->
+            val known = merged[row.series.id]
+            if (known == null || known.updatedAt <= row.updatedAt) merged[row.series.id] = row
+        }
+        cloudHistory = merged.values.sortedByDescending { it.updatedAt }
         historyLoaded = true
         historyError = ""
         persistCloudHistory()
@@ -301,6 +303,7 @@ class AccountManager(
         val account = credentials ?: return
         if (profile == null || closed || !autoSyncEnabled || autoSyncPending.isEmpty()) return
         val rows = autoSyncPending.values.toList()
+        val knownHistory = cloudHistory
         autoSyncPending.clear()
         rows.forEach { autoSyncQueued[it.series.id] = it }
         val token = generation
@@ -309,18 +312,18 @@ class AccountManager(
         worker.execute {
             if (token != generation || syncToken != autoSyncGeneration) return@execute
             val result = runCatching {
-                client.syncProgress(account, rows.map(::cloudProgress)) {
+                client.syncProgress(account, rows.map(::cloudProgress), knownHistory) {
                     token == generation && syncToken == autoSyncGeneration
                 }
             }
             main.post {
                 if (closed || token != generation || syncToken != autoSyncGeneration) return@post
                 val retry = result.fold(
-                    onSuccess = { confirmed ->
-                        acceptCloudProgress(confirmed.history)
-                        status = if (confirmed.failed.isEmpty()) "观看进度已自动同步到红果账号"
-                            else "部分观看进度尚未在云端确认，下次暂停或退出时重试"
-                        val ids = confirmed.failed.map { it.series.id }.toSet()
+                    onSuccess = { synced ->
+                        acceptUploadedProgress(synced.uploaded)
+                        status = if (synced.failed.isEmpty()) "观看进度已自动同步到红果账号"
+                            else "部分观看进度上传失败，下次暂停或退出时重试"
+                        val ids = synced.failed.map { it.series.id }.toSet()
                         rows.filter { it.series.id in ids }
                     },
                     onFailure = { error ->
@@ -451,7 +454,7 @@ class AccountManager(
     fun cloudRows(): List<CloudProgress> =
         if (credentials == null) emptyList() else cloudHistory.filter { it.position > 0 }
 
-    /** 手动同步使用最新的平台记录判定冲突，只有回读确认的进度才计入成功。 */
+    /** 手动同步使用已有云端缓存判定冲突，以上传接口响应统计结果。 */
     fun syncLocalToCloud(onDone: (pushed: Int, skipped: Int, failed: Int) -> Unit) {
         val account = credentials ?: run { toast("未登录"); return }
         if (profile == null) { toast("请先登录红果账号"); return }
@@ -463,6 +466,7 @@ class AccountManager(
                 it.episodeId.matches(Regex("[0-9]{1,30}"))
         }.map(::cloudProgress)
         if (rows.isEmpty()) { onDone(0, 0, 0); return }
+        val knownHistory = cloudHistory
         busy = true
         localSyncInProgress = true
         status = "正在把本机记录同步到红果账号…"
@@ -471,21 +475,21 @@ class AccountManager(
         worker.execute {
             if (closed || token != generation) return@execute
             val result = runCatching {
-                client.syncProgress(account, rows) { !closed && token == generation }
+                client.syncProgress(account, rows, knownHistory) { !closed && token == generation }
             }
             main.post {
                 if (closed || token != generation) return@post
                 busy = false
                 localSyncInProgress = false
                 onSyncStateChanged?.invoke()
-                result.onSuccess { confirmed ->
-                    acceptCloudProgress(confirmed.history)
-                    status = "同步完成：已确认 ${confirmed.uploaded.size} 部，跳过 ${confirmed.skipped.size} 部，未确认 ${confirmed.failed.size} 部"
+                result.onSuccess { synced ->
+                    acceptUploadedProgress(synced.uploaded)
+                    status = "同步完成：上传 ${synced.uploaded.size} 部，跳过 ${synced.skipped.size} 部，失败 ${synced.failed.size} 部"
                     changed()
-                    onDone(confirmed.uploaded.size, confirmed.skipped.size, confirmed.failed.size)
+                    onDone(synced.uploaded.size, synced.skipped.size, synced.failed.size)
                 }.onFailure { error ->
                     status = "同步未完成：${safeError(error)}"
-                    Log.w("HongguoTV", "Manual progress sync failed", error)
+                    Log.w("HongguoTV", "手动同步观看进度失败", error)
                     onDone(0, 0, rows.size)
                 }
             }
@@ -516,9 +520,10 @@ class AccountManager(
                     1 -> syncLocalToCloud { pushed, skipped, failed ->
                         toast(
                             when {
-                                failed > 0 -> "同步完成：已确认 $pushed 部，$failed 部未确认或失败"
+                                failed > 0 -> "同步完成：上传 $pushed 部，失败 $failed 部"
                                 pushed > 0 -> "已上传 $pushed 部到云端${if (skipped > 0) "，$skipped 部云端已是最新" else ""}"
-                                else -> "云端已是最新，无需上传"
+                                skipped > 0 -> "云端已是最新，无需上传"
+                                else -> "暂无可上传的本机观看记录"
                             }
                         )
                     }
@@ -545,9 +550,10 @@ class AccountManager(
             onSync = { syncLocalToCloud { pushed, skipped, failed ->
                 toast(
                     when {
-                        failed > 0 -> "同步完成：已确认 $pushed 部，$failed 部未确认或失败"
+                        failed > 0 -> "同步完成：上传 $pushed 部，失败 $failed 部"
                         pushed > 0 -> "已上传 $pushed 部到云端${if (skipped > 0) "，$skipped 部云端已是最新" else ""}"
-                        else -> "云端已是最新，无需上传"
+                        skipped > 0 -> "云端已是最新，无需上传"
+                        else -> "暂无可上传的本机观看记录"
                     }
                 )
             } },

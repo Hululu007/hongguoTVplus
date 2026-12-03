@@ -1587,12 +1587,13 @@ class MainActivity: Activity() {
                     accountManager.syncLocalToCloud { pushed,skipped,failed ->
                         val message=buildString {
                             append(when {
-                                pushed>0 -> "已上传并确认 $pushed 部红果观看进度"
-                                failed>0 -> "未能确认云端保存成功"
-                                else -> "云端已是最新，无需上传"
+                                pushed>0 -> "已上传 $pushed 部红果观看进度"
+                                failed>0 -> "观看进度上传失败"
+                                skipped>0 -> "云端已是最新，无需上传"
+                                else -> "暂无可上传的本机观看记录"
                             })
                             if(skipped>0) append("；$skipped 部云端已有相同或更新进度")
-                            if(failed>0) append("；$failed 部未确认或失败，可稍后重试")
+                            if(failed>0) append("；$failed 部上传失败，可稍后重试")
                         }
                         tvTools.info("同步完成",message,historySync)
                     }

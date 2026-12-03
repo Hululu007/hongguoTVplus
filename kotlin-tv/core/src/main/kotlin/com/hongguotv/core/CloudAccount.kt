@@ -78,12 +78,11 @@ internal fun cloudResponse(response: okhttp3.Response): String {
     return text
 }
 
-/** 只把从平台重新读到的进度计入同步成功。 */
+/** 根据上传接口的响应统计成功、跳过和失败的进度。 */
 data class CloudProgressSyncResult(
     val uploaded: List<CloudProgress>,
     val skipped: List<CloudProgress>,
     val failed: List<CloudProgress>,
-    val history: List<CloudProgress>,
 )
 
 data class CloudFavorite(val series: Series, val collectedAt: Long)
@@ -287,10 +286,11 @@ class CloudAccountClient(private val http: OkHttpClient, private val signer: Rem
         }
     }
 
-    /** 上传前保护手机端较新的记录，上传后重新查询平台，避免把请求受理当作保存成功。 */
+    /** 使用已有云端缓存判断冲突，上传接口返回成功即完成，不额外查询平台进度。 */
     fun syncProgress(
         credentials: AccountCredentials,
         rows: List<CloudProgress>,
+        knownHistory: List<CloudProgress>,
         canContinue: () -> Boolean,
     ): CloudProgressSyncResult {
         fun checkActive() {
@@ -303,8 +303,7 @@ class CloudAccountClient(private val http: OkHttpClient, private val signer: Rem
             actual.updatedAt / 1_000 > expected.updatedAt / 1_000
 
         checkActive()
-        var history = readProgress(credentials)
-        val known = history.associateBy { it.series.id }
+        val known = knownHistory.associateBy { it.series.id }
         val skipped = mutableListOf<CloudProgress>()
         val attempted = mutableListOf<CloudProgress>()
         for (row in rows) {
@@ -316,31 +315,19 @@ class CloudAccountClient(private val http: OkHttpClient, private val signer: Rem
             }
             attempted += row
         }
-        // 接口的 books 支持批量记录，避免手动同步时逐部等待签名和网络往返。
+        val uploaded = mutableListOf<CloudProgress>()
+        val failed = mutableListOf<CloudProgress>()
+        // 分批发送记录，按各批上传接口的响应统计结果。
         attempted.chunked(20).forEach { batch ->
             checkActive()
-            // 请求超时也可能已写入，最终统一按平台回读结果判断。
-            runCatching { uploadProgress(credentials, batch) }
-        }
-        val uploaded = mutableListOf<CloudProgress>()
-        var unconfirmed: List<CloudProgress> = attempted
-        repeat(2) { attempt ->
-            if (unconfirmed.isEmpty()) return@repeat
+            val result = runCatching { uploadProgress(credentials, batch) }
             checkActive()
-            if (attempt > 0) Thread.sleep(750)
-            checkActive()
-            history = readProgress(credentials)
-            val returned = history.associateBy { it.series.id }
-            unconfirmed = unconfirmed.filter { expected ->
-                val actual = returned[expected.series.id]
-                when {
-                    actual != null && samePosition(expected, actual) -> { uploaded += expected; false }
-                    actual != null && newer(expected, actual) -> { skipped += expected; false }
-                    else -> true
-                }
-            }
+            result.fold(
+                onSuccess = { uploaded += batch },
+                onFailure = { failed += batch },
+            )
         }
-        return CloudProgressSyncResult(uploaded, skipped, unconfirmed, history)
+        return CloudProgressSyncResult(uploaded, skipped, failed)
     }
 
     fun upload(credentials: AccountCredentials, progress: CloudProgress, episodeCount: Int) {
