@@ -24,6 +24,7 @@ import android.widget.LinearLayout
 import android.widget.PopupMenu
 import android.widget.ProgressBar
 import android.widget.TextView
+import com.hongguotv.core.CloudProgress
 import com.hongguotv.core.HotSearchTopic
 import com.hongguotv.core.NewReleaseCalendar
 import com.hongguotv.core.Series
@@ -42,7 +43,7 @@ class PortraitPages(
     private fun column() = PortraitUi.column(activity)
     private fun row() = PortraitUi.row(activity)
     private fun lp(w: Int = -1, h: Int = -2) = PortraitUi.lp(w, h)
-    private var recentWatchScrollX = 0
+    private val recentWatchScrollX = mutableMapOf<Boolean, Int>()
 
     // 扣除列表外层缩进，使标题与排行榜、新剧的页头保持相同边距。
     private fun listPageTitle(page: PortraitListPage, label: String) = PortraitUi.pageTitle(activity, label).apply {
@@ -307,7 +308,7 @@ class PortraitPages(
         }, lp())
     }
 
-    /** 最近观看按剧集复用卡片，进度和收藏变化只更新各自的内容。 */
+    /** 本机与云端最近观看共用常驻页签，按剧集复用卡片与各自的横向滚动位置。 */
     fun mine(page: PortraitListPage): (Boolean) -> Unit {
         val body=column(); page.addBlock(body)
         // 列表外层已有缩进，页内元素补足到统一的 16dp 边距。
@@ -328,16 +329,32 @@ class PortraitPages(
 
         val recent = column()
         val recentHeading = row().apply { setPadding(startPadding, 0, dp(8), 0) }
-        recentHeading.addView(text("最近观看", 20f).apply {
-            setTypeface(null, Typeface.BOLD)
-            setPadding(0, dp(16), 0, dp(10))
-        }, lp(0, -2).apply { weight = 1f })
-        recentHeading.addView(ImageView(activity).apply {
+        val recentTabs = listOf(false to "最近观看", true to "云端记录")
+        val recentTabRow = row()
+        val recentTabViews = recentTabs.mapIndexed { index, (cloud, label) ->
+            val tab = column()
+            val button = text(label, 20f).apply {
+                minHeight = dp(44)
+                setPadding(0, dp(16), 0, dp(10))
+                isFocusable = true
+                background = PortraitStyle.selectable(activity, Color.TRANSPARENT, radius = 6)
+                setOnClickListener { activity.selectMineHistoryTab(cloud) }
+            }
+            val marker = View(activity).apply {
+                background = PortraitStyle.shape(activity, PortraitStyle.accent, radius = 2)
+            }
+            tab.addView(button, lp(-2, -2))
+            tab.addView(marker, lp(-1, dp(3)))
+            recentTabRow.addView(tab, lp(-2, -2).apply { if (index > 0) leftMargin = dp(22) })
+            button to marker
+        }
+        recentHeading.addView(recentTabRow, lp(0, -2).apply { weight = 1f })
+        val clearRecent = ImageView(activity).apply {
             setImageResource(R.drawable.ic_delete)
             setColorFilter(PortraitStyle.muted)
             setPadding(dp(12), dp(12), dp(12), dp(12))
             background = PortraitStyle.selectable(activity, Color.TRANSPARENT, radius = 22)
-            contentDescription = "删除全部播放记录"
+            contentDescription = "删除全部本机播放记录"
             isFocusable = true
             setOnClickListener {
                 lateinit var confirmation: AlertDialog
@@ -348,29 +365,51 @@ class PortraitPages(
                     activity.renderPhoneTab()
                 }, lp())
                 buttons.addView(PhoneDialog.button(activity, "取消") { confirmation.dismiss() }, lp().apply { topMargin = dp(10) })
-                confirmation = PhoneDialog.sheet(activity, "删除播放记录", "是否删除全部播放记录？删除后无法恢复。", buttons)
+                confirmation = PhoneDialog.sheet(activity, "删除播放记录", "是否删除全部本机播放记录？删除后无法恢复。", buttons)
                 confirmation.show()
             }
-        }, lp(dp(44), dp(44)))
+        }
+        recentHeading.addView(clearRecent, lp(dp(44), dp(44)))
         recent.addView(recentHeading, lp())
-        val restoreRecentScrollX = recentWatchScrollX
+        var displayedCloud = activity.mineCloudHistorySelected
+        var restoreRecentScroll = true
         val strip = HorizontalScrollView(activity).apply { isHorizontalScrollBarEnabled = false }
         val cards = row().apply { gravity = Gravity.TOP; setPadding(startPadding, 0, dp(16), 0) }
         strip.addView(cards)
-        // 详情返回会重建列表，先恢复横向位置，让共享封面动画找到原来的卡片。
-        strip.addOnLayoutChangeListener(object : View.OnLayoutChangeListener {
-            override fun onLayoutChange(
-                view: View, left: Int, top: Int, right: Int, bottom: Int,
-                oldLeft: Int, oldTop: Int, oldRight: Int, oldBottom: Int,
-            ) {
-                view.removeOnLayoutChangeListener(this)
-                strip.scrollTo(restoreRecentScrollX, 0)
+        // 切换来源与详情返回时，在卡片完成测量后恢复对应来源的位置。
+        strip.viewTreeObserver.addOnPreDrawListener {
+            if (restoreRecentScroll && strip.isShown) {
+                strip.scrollTo(recentWatchScrollX[displayedCloud] ?: 0, 0)
+                restoreRecentScroll = false
             }
-        })
-        strip.viewTreeObserver.addOnScrollChangedListener {
-            if (strip.isShown) recentWatchScrollX = strip.scrollX
+            true
         }
+        strip.viewTreeObserver.addOnScrollChangedListener {
+            if (strip.isShown && !restoreRecentScroll) recentWatchScrollX[displayedCloud] = strip.scrollX
+        }
+        val cloudStatus = text("", 13f, PortraitStyle.muted).apply {
+            setPadding(startPadding, dp(10), edge, dp(10))
+            setOnClickListener {
+                if (activity.phoneAccount.signedIn && !activity.phoneAccount.cloudHistoryLoading) {
+                    activity.phoneAccount.refreshHistory()
+                }
+            }
+        }
+        recent.addView(cloudStatus, lp())
         recent.addView(strip, lp())
+        val emptyRecent = column().apply {
+            gravity = Gravity.CENTER
+            minimumHeight = dp(164)
+            setPadding(startPadding, dp(16), edge, dp(16))
+        }
+        val recentHint = text("暂无最近观看", 14f, PortraitStyle.muted).apply { gravity = Gravity.CENTER }
+        emptyRecent.addView(recentHint, lp())
+        val recentAction = PhoneDialog.button(activity, "登录红果账号", primary = true) {
+            val account = activity.phoneAccount
+            if (account.signedIn) account.refreshHistory() else account.qrLogin(activity)
+        }
+        emptyRecent.addView(recentAction, lp(-2, -2).apply { gravity = Gravity.CENTER_HORIZONTAL; topMargin = dp(12) })
+        recent.addView(emptyRecent, lp())
         body.addView(recent, lp())
         val retainedCards = mutableMapOf<String, RecentWatchCard>()
 
@@ -419,10 +458,61 @@ class PortraitPages(
         page.addBlock(offline.header)
         page.addRows(offline.adapter)
         var shownHistory: List<WatchProgress>? = null
+        var shownRecentCloud: Boolean? = null
         var shownFavorites: List<Series>? = null
         return { _ ->
-            val history = activity.phoneLibrary.history().take(30)
-            if (shownHistory != history) {
+            val account = activity.phoneAccount
+            val cloudSelected = activity.mineCloudHistorySelected
+            val cloudRows = if (cloudSelected && account.signedIn) account.cloudRows() else emptyList()
+            val cloudById = cloudRows.associateBy { it.series.id }
+            val history = if (cloudSelected) cloudRows.map { cloud ->
+                WatchProgress(cloud.series, cloud.episodeId, cloud.episodeIndex, cloud.position, cloud.duration,
+                    cloud.duration > 0 && cloud.position >= cloud.duration, cloud.updatedAt)
+            } else activity.phoneLibrary.history().take(30)
+            val sourceChanged = shownRecentCloud != cloudSelected
+            if (sourceChanged) {
+                if (shownRecentCloud != null && strip.isShown && !restoreRecentScroll) {
+                    recentWatchScrollX[displayedCloud] = strip.scrollX
+                }
+                displayedCloud = cloudSelected
+                restoreRecentScroll = true
+            }
+            recentTabViews.forEachIndexed { index, (button, marker) ->
+                val selected = recentTabs[index].first == cloudSelected
+                button.isSelected = selected
+                button.setTextColor(if (selected) PortraitStyle.text else PortraitStyle.muted)
+                button.setTypeface(null, if (selected) Typeface.BOLD else Typeface.NORMAL)
+                button.contentDescription = "${button.text}，${if (selected) "已选中" else "未选中"}"
+                marker.visibility = if (selected) View.VISIBLE else View.INVISIBLE
+            }
+            clearRecent.visibility = if (!cloudSelected && history.isNotEmpty()) View.VISIBLE else View.INVISIBLE
+            clearRecent.isEnabled = !cloudSelected && history.isNotEmpty()
+            val problem = account.cloudHistoryError
+            val fetching = account.cloudHistoryLoading
+            cloudStatus.text = if (fetching) "正在同步云端记录…" else "$problem，点击重试"
+            cloudStatus.visibility = if (cloudSelected && account.signedIn && history.isNotEmpty() &&
+                (fetching || problem.isNotBlank())) View.VISIBLE else View.GONE
+            cloudStatus.isClickable = !fetching && problem.isNotBlank()
+            strip.visibility = if (history.isEmpty()) View.GONE else View.VISIBLE
+            emptyRecent.visibility = if (history.isEmpty()) View.VISIBLE else View.GONE
+            recentHint.text = when {
+                !cloudSelected -> "暂无最近观看"
+                !account.signedIn -> if (account.isBusy) "正在连接红果账号…" else "登录红果账号后查看云端记录"
+                fetching -> "正在同步云端记录…"
+                problem.isNotBlank() -> problem
+                !account.cloudHistoryReady -> "正在同步云端记录…"
+                else -> "暂无云端记录"
+            }
+            recentAction.text = when {
+                !account.signedIn -> "登录红果账号"
+                problem.isNotBlank() -> "重新加载"
+                else -> "刷新云端记录"
+            }
+            recentAction.visibility = if (cloudSelected && (!account.signedIn ||
+                (!fetching && (account.cloudHistoryReady || problem.isNotBlank())))) View.VISIBLE else View.GONE
+            recentAction.isEnabled = if (account.signedIn) !fetching else !account.isBusy
+            recentAction.alpha = if (recentAction.isEnabled) 1f else .5f
+            if (shownHistory != history || sourceChanged) {
                 val ids = history.map { it.series.id }.toSet()
                 retainedCards.keys.filter { it !in ids }.forEach { id ->
                     retainedCards.remove(id)?.let { entry ->
@@ -436,10 +526,11 @@ class PortraitPages(
                         cards.removeView(entry.card)
                         cards.addView(entry.card, index, lp(dp(96), -2).apply { rightMargin = dp(12) })
                     }
-                    updateRecentWatchCard(entry, watch)
+                    updateRecentWatchCard(entry, watch, cloudById[watch.series.id])
                 }
-                recent.visibility = if (history.isEmpty()) View.GONE else View.VISIBLE
                 shownHistory = history
+                shownRecentCloud = cloudSelected
+                if (sourceChanged) strip.requestLayout()
             }
             val selectedTab = contentTabs.indexOf(activity.mineContentTab).coerceAtLeast(0)
             val offlineSelected = selectedTab == 2
@@ -504,7 +595,8 @@ class PortraitPages(
         }
     }
 
-    private class RecentWatchCard(val card: PortraitUi.PosterCard, val progress: ProgressBar, var watch: WatchProgress)
+    private class RecentWatchCard(val card: PortraitUi.PosterCard, val progress: ProgressBar,
+        var watch: WatchProgress, var cloud: CloudProgress? = null)
 
     private fun recentWatchCard(watch: WatchProgress): RecentWatchCard {
         val card = PortraitUi.PosterCard(activity)
@@ -520,14 +612,17 @@ class PortraitPages(
             leftMargin = dp(8); rightMargin = dp(8); bottomMargin = dp(7)
         })
         val entry = RecentWatchCard(card, progress, watch)
-        card.setOnClickListener { activity.openDetailPhone(entry.watch.series, cover = card.image) }
+        card.setOnClickListener {
+            activity.openDetailPhone(entry.watch.series, resume = entry.cloud != null, cover = card.image, cloud = entry.cloud)
+        }
         card.setOnLongClickListener {
             val current = entry.watch
+            val cloud = entry.cloud
             val menu = PopupMenu(PortraitStyle.popupContext(activity), card)
             menu.menu.add(0, 0, 0, "继续播放")
-            menu.menu.add(0, 1, 1, "从最近观看中移除")
+            if (cloud == null) menu.menu.add(0, 1, 1, "从最近观看中移除")
             menu.setOnMenuItemClickListener { item ->
-                if (item.itemId == 0) activity.openDetailPhone(current.series, resume = true)
+                if (item.itemId == 0) activity.openDetailPhone(current.series, resume = true, cloud = cloud)
                 else { activity.phoneLibrary.removeHistory(current.series.id); activity.renderPhoneTab() }
                 true
             }
@@ -537,13 +632,18 @@ class PortraitPages(
         return entry
     }
 
-    private fun updateRecentWatchCard(entry: RecentWatchCard, watch: WatchProgress) {
+    private fun updateRecentWatchCard(entry: RecentWatchCard, watch: WatchProgress, cloud: CloudProgress?) {
         val previous = entry.watch
         entry.watch = watch
+        entry.cloud = cloud
         val card = entry.card
-        card.image.transitionName = PosterSharedTransition.posterName(watch.series.id, source = "recent")
+        card.image.transitionName = PosterSharedTransition.posterName(watch.series.id, source = if (cloud != null) "recent-cloud" else "recent")
         card.title.text = watch.series.title
-        card.badge.text = if (watch.completed) "看完第 ${watch.episodeIndex + 1} 集" else "看到第 ${watch.episodeIndex + 1} 集"
+        card.badge.text = when {
+            cloud != null -> "云端 · 第 ${watch.episodeIndex + 1} 集"
+            watch.completed -> "看完第 ${watch.episodeIndex + 1} 集"
+            else -> "看到第 ${watch.episodeIndex + 1} 集"
+        }
         card.contentDescription = "${watch.series.title}，${card.badge.text}"
         if (card.image.drawable == null) loadCover(card.image, watch.series.cover)
         else if (previous.series.cover != watch.series.cover) activity.updatePhoneCover(card.image, watch.series.cover)

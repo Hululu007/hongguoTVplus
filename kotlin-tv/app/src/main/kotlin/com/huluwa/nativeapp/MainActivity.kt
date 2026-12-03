@@ -122,6 +122,16 @@ class MainActivity: Activity() {
     val mineContentTab get() = StartupSettings.string("mineContentTab").takeIf {
         it in listOf("favorites", "reservations", "offline")
     } ?: "favorites"
+    var mineCloudHistorySelected = false
+        private set
+
+    fun selectMineHistoryTab(cloud: Boolean) {
+        if (mineCloudHistorySelected == cloud) return
+        mineCloudHistorySelected = cloud
+        renderPhoneTab()
+        if (cloud && accountManager.signedIn) accountManager.refreshHistory()
+    }
+
     fun selectMineContentTab(tab: String) {
         if (tab !in listOf("favorites", "reservations", "offline")) return
         StartupSettings.set("mineContentTab", tab)
@@ -6933,7 +6943,8 @@ class MainActivity: Activity() {
         "rank" -> phoneRankLoading
         "new" -> phoneNewReleaseLoading
         "search" -> phoneHotLoading || phoneSearching
-        "mine" -> mineContentTab!="offline" && favoriteMonitor.isRunning(phoneFavoriteTarget)
+        "mine" -> (mineCloudHistorySelected && accountManager.cloudHistoryLoading) ||
+            (mineContentTab!="offline" && favoriteMonitor.isRunning(phoneFavoriteTarget))
         "fav" -> favoriteMonitor.isRunning(phoneFavoriteTarget)
         else -> false
     }
@@ -7488,6 +7499,7 @@ class MainActivity: Activity() {
             "new" -> { prepareNewReleaseCalendarPhone(); loadNewReleasesPhone() }
             "search" -> if(phoneQuery.isNotBlank()) runPhoneSearch(phoneQuery) else loadHotSearchPhone()
             "mine", "fav" -> {
+                if(phoneTab=="mine" && mineCloudHistorySelected && accountManager.signedIn) accountManager.refreshHistory()
                 if(phoneTab=="fav" || mineContentTab!="offline") checkFavoriteUpdates(force=true)
                 renderPhone()
             }
@@ -7561,10 +7573,10 @@ class MainActivity: Activity() {
     }
 
     /** 手机详情入口：复用 openDetail 的数据流，统一由 PortraitDetail 渲染。 */
-    fun openDetailPhone(series: com.hongguotv.core.Series,resume: Boolean=false,cover: ImageView?=null) {
+    fun openDetailPhone(series: com.hongguotv.core.Series,resume: Boolean=false,cover: ImageView?=null,cloud: CloudProgress?=null) {
         offlineOnly = false
         playbackAlgorithms.beginPlayback(series.id)
-        if(!phoneLayout()) { openDetail(series,resume); return }
+        if(!phoneLayout()) { openDetail(series,resume,cloud=cloud); return }
         phoneCoverTransition?.cancel(); phoneCoverTransition=null
         val sharedCover=if(!resume && cover!=null) PosterSharedTransition.capture(root,cover) else null
         rememberPhoneCatalogPosition()
@@ -7589,7 +7601,7 @@ class MainActivity: Activity() {
             pendingDetail=result.series
             // done lambda 同样是非内联的，不能 return：用 if/else 表达「已转回横屏就交给 TV 版」
             if(!phoneLayout()) {
-                openDetail(series,resume,preloaded=result)
+                openDetail(series,resume,cloud=cloud,preloaded=result)
             } else {
                 detail=result
                 val restored=restoringPhoneDetail?.takeIf { it.series?.id==result.series.id }
@@ -7611,8 +7623,16 @@ class MainActivity: Activity() {
                     episodeIndex=0; group=0
                     renderPhoneDetail(result)
                 } else {
-                    val progress=library.progress(result.series.id)
-                    val target=ResumePlayback.target(result.episodes,progress?.episodeId,progress?.position ?: 0,progress?.completed==true)
+                    val cloudResume=cloud?.takeIf { it.series.id==result.series.id }
+                    val target=if(cloudResume!=null) {
+                        // 明确点击云端记录时按该条续播，不提前覆盖本机记录。
+                        val index=result.episodes.indexOf(cloudResume.episodeId).takeIf { it>=0 }
+                            ?: cloudResume.episodeIndex.coerceIn(0,result.episodes.lastIndex)
+                        ResumeTarget(index,cloudResume.position.coerceAtLeast(0))
+                    } else {
+                        val progress=library.progress(result.series.id)
+                        ResumePlayback.target(result.episodes,progress?.episodeId,progress?.position ?: 0,progress?.completed==true)
+                    }
                     episodeIndex=target.index; group=episodeIndex/20
                     if(resume) playEpisodePhone(target.index,target.position)
                     else {
@@ -7629,7 +7649,7 @@ class MainActivity: Activity() {
         work(seriesDetailRequest(series), apply, { problem ->
             if(scheduled!=null) apply(Detail(scheduled,emptyList()))
             else if(phoneLayout()) {
-                portraitDetail.renderState(root,problem.message ?: "加载失败",series=series,retry={ openDetailPhone(series,resume) })
+                portraitDetail.renderState(root,problem.message ?: "加载失败",series=series,retry={ openDetailPhone(series,resume,cloud=cloud) })
             }
         })
     }

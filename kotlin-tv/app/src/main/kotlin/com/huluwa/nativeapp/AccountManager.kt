@@ -185,6 +185,8 @@ class AccountManager(
     private var profile: CloudProfile? = null
     private var cloudHistory = emptyList<CloudProgress>()
     private var historyLoaded = false
+    private var historyLoading = false
+    private var historyError = ""
     private var status = "未登录"
     private var busy = false
     var onAccountChanged: (() -> Unit)? = null
@@ -199,6 +201,9 @@ class AccountManager(
 
     /** 云端观看记录数量；只在账号 UI 读取，避免各页面重复解析 accountLabel。 */
     val cloudCount: Int get() = cloudRows().size
+    val cloudHistoryLoading: Boolean get() = historyLoading
+    val cloudHistoryError: String get() = historyError
+    val cloudHistoryReady: Boolean get() = historyLoaded
 
     val accountLabel: String get() {
         val p = profile
@@ -434,8 +439,10 @@ class AccountManager(
     /** 拉取云端历史，仅作只读展示：不合并不回写本机记录。 */
     fun refreshHistory(onDone: (() -> Unit)? = null) {
         val account = credentials ?: run { onDone?.invoke(); return }
-        if (closed) { onDone?.invoke(); return }
+        if (closed || historyLoading) { onDone?.invoke(); return }
         val token = generation
+        historyLoading = true
+        historyError = ""
         status = "正在读取云端观看历史…"
         changed()
         worker.execute {
@@ -443,6 +450,7 @@ class AccountManager(
             val result = runCatching { client.history(account) }
             main.post {
                 if (closed || token != generation) { onDone?.invoke(); return@post }
+                historyLoading = false
                 result
                     .onSuccess { rows ->
                         cloudHistory = rows.distinctBy { it.series.id }
@@ -452,7 +460,8 @@ class AccountManager(
                         changed()
                     }
                     .onFailure { error ->
-                        status = "云端历史读取失败：${safeError(error)}"
+                        historyError = "云端记录加载失败：${safeError(error)}"
+                        status = historyError
                         changed()
                     }
                 onDone?.invoke()
@@ -609,7 +618,8 @@ class AccountManager(
         dialog.show()
     }
 
-    private fun qrLogin(activity: android.app.Activity) {
+    fun qrLogin(activity: android.app.Activity) {
+        if (closed || busy) { toast("账号操作进行中，请稍候"); return }
         val login = WebLogin(http)
         task(
             { login.qr() },
@@ -718,6 +728,8 @@ class AccountManager(
         profile = account
         cloudHistory = emptyList()
         historyLoaded = false
+        historyLoading = false
+        historyError = ""
         generation++
         status = "已登录，正在读取云端历史…"
         changed()
@@ -734,6 +746,8 @@ class AccountManager(
         profile = null
         cloudHistory = emptyList()
         historyLoaded = false
+        historyLoading = false
+        historyError = ""
         http.dispatcher.cancelAll()
         status = "已退出账号"
         changed()
