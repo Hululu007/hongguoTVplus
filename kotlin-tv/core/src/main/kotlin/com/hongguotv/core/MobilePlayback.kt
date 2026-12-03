@@ -194,12 +194,13 @@ internal object MobilePlayback {
         profile: SignerProfile,
         now: Long,
         host: String = MODEL_BASE.removePrefix("https://"),
-        deviceLevel: Int = 1,
+        deviceLevel: Int = 4,
     ): Request {
         require(id.matches(Regex("[0-9]{1,30}")))
         if (!profile.available || profile.params["cdid"].isNullOrBlank()) {
             throw SignatureException("本机匿名设备尚未就绪")
         }
+        // 现行 App 接口沿用上游 level=4/platform=1024，争取直接取得 HEVC 档位。
         val payload = JSONObject()
             .put("video_id", id)
             .put("video_id_type", 0)
@@ -208,6 +209,8 @@ internal object MobilePlayback {
             .put("need_mp4_align", false)
             .put("use_os_player", false)
             .put("video_platform", 1024)
+            .put("source", 4)
+            .put("from_video_id", "")
         val raw = payload.toString().toByteArray(Charsets.UTF_8)
         val gzip = ByteArrayOutputStream().also { output -> GZIPOutputStream(output).use { it.write(raw) } }.toByteArray()
         val signed = PlaybackV5Signer.shared.sign(

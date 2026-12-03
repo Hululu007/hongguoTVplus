@@ -208,7 +208,7 @@ class PlaybackCompatibilityFallbackTest {
         assertEquals(listOf(multiPath), requests.map { it.url.encodedPath })
     }
 
-    @Test fun incompatibleSourcesCountOneFailurePerStreamAndNeverUseOtherAlgorithms() {
+    @Test fun incompatibleSourcesNeverCountAsAlgorithmFailuresOrUseOtherAlgorithms() {
         val policy = policy()
         val requests = mutableListOf<Request>()
         val repo = repository(policy) { request ->
@@ -221,7 +221,8 @@ class PlaybackCompatibilityFallbackTest {
             assertNull(policy.unavailable)
         }
         assertThrows(UnplayableVideoException::class.java) { repo.stream(episodeId, playback = true) }
-        assertEquals(PlaybackAlgorithm.FRIDA, policy.unavailable?.algorithm)
+        // 三次完整片源不兼容也不能触发手动算法告警。
+        assertNull(policy.unavailable)
         assertEquals(PlaybackAlgorithm.FRIDA, policy.algorithm)
         // 每次完整取址内部有 3 轮不兼容重试，三次 stream 共 9 个请求。
         assertEquals(9, requests.size)

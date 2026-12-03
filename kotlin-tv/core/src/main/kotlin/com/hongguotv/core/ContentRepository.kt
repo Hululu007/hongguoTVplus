@@ -1204,8 +1204,9 @@ open class ContentRepository(
                     RequestScope.current()?.ensureActive()
                     // 外层页面超时不代表算法失效；单个算法的独立预算耗尽则允许降级。
                     if (policy.isAutomatic && RequestScope.remainingMillis()?.let { it <= 0 } == true) throw problem
-                    if (!foreground) throw problem
                     bound.modelCache.evict(id)
+                    // 没有兼容编码属于当前集的片源问题，不累计算法失败或触发全局冷却。
+                    if (problem is UnplayableVideoException || !foreground) throw problem
                     policy.addressFailed(attempt)
                     // 本地未达到三次阈值时继续本地；已经切换或冷却后不重复尝试旧算法。
                     if (policy.algorithm != attempt.algorithm || attempt.algorithm != PlaybackAlgorithm.LOCAL) {
@@ -1316,19 +1317,27 @@ open class ContentRepository(
         try {
             return streamFromModel(addressModel(id, albumEpisode = albumEpisode, ahead = ahead),maxQuality)
         } catch (unplayable: UnplayableVideoException) {
-            // 平台可能间歇下发不兼容模型：先在绑定的算法内有界重取，再由外层决定降级。
-            // 始终使用电视兼容档位，不切到 level=3，也不反复更换设备。
+            // 编码协商仍无兼容资源时，在同一算法内有界重取，耗尽后按片源不兼容返回。
+            // 旧接口仍使用电视兼容档位，不切到 level=3，也不反复更换设备。
             var failure=unplayable
             for(round in 1 until PLAYBACK_RETRY_ROUNDS) {
                 if(Thread.currentThread().isInterrupted) throw java.io.InterruptedIOException("播放请求已取消")
                 RequestScope.ensureActive()
+                RequestScope.current()?.ensureActive()
                 modelCache.evict(id)
+                if (RequestScope.remainingMillis()?.let { it <= 0L } == true) throw failure
                 if(round>1) Thread.sleep(RETRY_BACKOFF_MS*(round-1))
                 try {
                     val (level,preferAlt)=RETRY_PLANS[round-1]
                     return streamFromModel(addressModel(id,level,preferAlt,albumEpisode,ahead),maxQuality)
                 } catch(next: UnplayableVideoException) {
                     failure=next
+                } catch(next: IOException) {
+                    RequestScope.ensureActive()
+                    RequestScope.current()?.ensureActive()
+                    // 已确定片源不兼容时，不能因后续兼容重取耗尽预算而误记算法失败。
+                    if (RequestScope.remainingMillis()?.let { it <= 0L } == true) throw failure
+                    throw next
                 }
             }
             // 最后一轮的不兼容模型也要移除，避免下一次播放直接命中坏缓存。
@@ -1340,71 +1349,120 @@ open class ContentRepository(
     private fun streamFromModel(model: JSONObject, maxQuality: Int): StreamInfo {
         // V5 与旧播放模型共用地址、密钥解析和既有 CENC 播放链路。
         directStreamFromModel(model,maxQuality)?.let { return it }
-        val raw=model.opt("fallback_api")
-        val fallback=when(raw) { is JSONObject -> raw.str("fallback_api"); is JSONArray -> raw.optString(0); else -> runCatching { JSONObject(raw.toString()).str("fallback_api") }.getOrDefault(raw.toString()) }
-        if(!fallback.startsWith("https://")) throw IOException("播放地址格式异常")
-        val info=JSONObject(text(fallback)).optJSONObject("video_info")?.optJSONObject("data") ?: throw IOException("没有播放资源")
-        val videoList=info.optJSONObject("video_list") ?: throw IOException("没有可用清晰度")
-        // ByteVC2 resources can expose playable audio but no video track in Android's MP4 extractor.
-        // Keep missing legacy codec labels usable, but never select a known incompatible variant.
-        val rows=videoList.keys().asSequence().mapNotNull { k -> videoList.optJSONObject(k)?.let { k to it } }.filter {
-            it.second.str("main_url").isNotEmpty() && it.second.str("codec_type").lowercase() !in setOf("bytevc2","bvc2")
-        }.map { (k,o) -> Triple(qualityNumber(o.str("quality_desc").ifEmpty { o.str("height").ifEmpty { o.str("vheight").ifEmpty { o.str("quality").ifEmpty { k } } } }),k,o) }.sortedByDescending { it.first }.toList()
-        val selected=rows.firstOrNull { it.first<=maxQuality } ?: rows.lastOrNull() ?: throw UnplayableVideoException(
-            "本集片源暂不兼容，请播放下一集",
-            // 诊断：不整段截断（截断会漏掉后面的清晰度条目），逐条给紧凑摘要，
-            // 并带上该模型来源路由，定位降级模型由哪条接口下发。
-            "route="+model.optString(ROUTE_KEY).ifEmpty { "unknown" }+" lvl="+model.optString(LEVEL_KEY).ifEmpty { "?" }+" video_list="+compactVideoList(videoList))
-        val item=selected.third; var url=cleanUrl(item.str("main_url")); val seed=info.str("key_seed")
-        if(seed.isNotEmpty()) url=MediaCrypto.decryptUrl(url,decode64(seed))
-        if(!url.startsWith("https://") && !url.startsWith("http://")) throw IOException("播放地址无效")
-        val key=item.str("spade_a").takeIf { it.isNotEmpty() }?.let(MediaCrypto::deriveKey)
-        val quality=if(selected.first>0) "${selected.first}P"+(if(selected.first>maxQuality) "（兼容资源）" else "") else "自动"
-        // 时间戳兼容秒/毫秒；同时采用模型与 CDN 签名中最早的截止时间。
-        val parsed=url.toHttpUrlOrNull()
-        val expires=(listOf(model.optLong("expire_time"),model.optLong("url_expire"),info.optLong("expire_time"),info.optLong("url_expire"))+
-            listOf("x-expires","expires","expire","expire_time").mapNotNull { parsed?.queryParameter(it)?.toLongOrNull() })
-            .filter { it>0 }.map { if(it<1_000_000_000_000L) it*1000 else it }.minOrNull() ?: 0L
-        val backups = listOf("backup_url", "backup_url_1", "backup_url_2").mapNotNull { field ->
-            runCatching {
-                val rawUrl = cleanUrl(item.str(field))
-                val candidate = if (rawUrl.isNotEmpty() && !rawUrl.startsWith("http") && seed.isNotEmpty())
-                    MediaCrypto.decryptUrl(rawUrl, decode64(seed)) else rawUrl
-                candidate.takeIf { it.startsWith("https://") || it.startsWith("http://") }
-            }.getOrNull()
-        }.distinct().filterNot { it == url }
-        return StreamInfo(url,key,quality,expires,backupUrls=backups)
+        val raw = model.opt("fallback_api")
+        val value = when (raw) {
+            is JSONObject -> raw.str("fallback_api")
+            is JSONArray -> raw.optString(0)
+            else -> runCatching { JSONObject(raw.toString()).str("fallback_api") }.getOrDefault(raw.toString())
+        }
+        val fallback = cleanUrl(value).toHttpUrlOrNull()?.takeIf {
+            it.isHttps && it.username.isEmpty() && it.password.isEmpty()
+        } ?: throw IOException("播放地址格式异常")
+
+        // 移植上游 MobilePlayback.compatibleLadder：只向模型附带的 VOD 接口协商编码。
+        // 已知模型没有兼容档位时直接协商；旧模型仅带 fallback_api 时先读取原接口。
+        val endpoints = buildList {
+            if (!model.has("video_list")) add(fallback)
+            add(fallback.newBuilder().setQueryParameter("codec_type", "1").build())
+            add(fallback.newBuilder().setQueryParameter("codec_type", "3").build())
+            add(fallback.newBuilder().setQueryParameter("codec_type", "0")
+                .setQueryParameter("force_codec", "h264").build())
+        }.distinct()
+        val transport = playbackTransport().newBuilder().cookieJar(okhttp3.CookieJar.NO_COOKIES).build()
+        var incompatible: UnplayableVideoException? = if (model.has("video_list")) incompatibleVideo(model) else null
+        var failure: IOException? = null
+        for (endpoint in endpoints) {
+            RequestScope.ensureActive()
+            RequestScope.current()?.ensureActive()
+            if (RequestScope.remainingMillis()?.let { it <= 0L } == true) {
+                throw incompatible ?: failure ?: java.io.InterruptedIOException("播放取址超时，请稍后重试")
+            }
+            try {
+                val info = playbackVideoInfo(endpoint.toString(), transport)
+                    .put(ROUTE_KEY, model.optString(ROUTE_KEY))
+                    .put(LEVEL_KEY, model.optString(LEVEL_KEY))
+                val stream = directStreamFromModel(info, maxQuality)
+                    ?: throw UnplayableVideoException("本集片源暂不兼容，请播放下一集")
+                // 原模型与 VOD/CDN 的有效期取最早值，避免兼容源被缓存到签名过期以后。
+                val expires = listOf(playbackExpiry(model, stream.url), stream.expiresAt)
+                    .filter { it > 0L }.minOrNull() ?: 0L
+                return stream.copy(expiresAt = expires)
+            } catch (problem: UnplayableVideoException) {
+                incompatible = problem
+            } catch (problem: IOException) {
+                // 页面取消或总预算耗尽时立即终止；单次接口失败仍允许下一种编码回退。
+                RequestScope.ensureActive()
+                RequestScope.current()?.ensureActive()
+                if (RequestScope.remainingMillis()?.let { it <= 0L } == true) throw incompatible ?: problem
+                failure = problem
+            }
+        }
+        // 已取得有效模型但所有编码均不兼容时，不能把它误报成签名算法失效。
+        throw incompatible ?: failure ?: UnplayableVideoException("本集片源暂不兼容，请播放下一集")
     }
+
+    /** VOD 请求不附带账号 Cookie 或签名头，沿用当前取址预算并限制实际响应大小。 */
+    private fun playbackVideoInfo(url: String, transport: OkHttpClient): JSONObject {
+        val request = Request.Builder().url(url).header("Accept", "application/json").get().build()
+        return RequestScope.execute(transport.newCall(request)) { response ->
+            if (!response.isSuccessful) throw IOException("播放信息请求失败（HTTP ${response.code}）")
+            val source = response.body?.source() ?: throw IOException("播放信息格式异常")
+            val limit = 2 * 1024 * 1024L
+            source.request(limit + 1)
+            if (source.buffer.size > limit) throw IOException("播放信息过大")
+            val root = try { JSONObject(source.readUtf8()) } catch (_: org.json.JSONException) {
+                throw IOException("播放信息格式异常")
+            }
+            root.optJSONObject("video_info")?.optJSONObject("data") ?: throw IOException("没有播放资源")
+        }
+    }
+
     /** 新播放模型的 video_list 可为数组或对象，元数据和 CENC 密钥材料分开存放。 */
     private fun directStreamFromModel(model: JSONObject, maxQuality: Int): StreamInfo? {
-        val list=model.opt("video_list") ?: return null
-        val items=when(list) {
-            is JSONArray -> list.objects()
-            is JSONObject -> list.keys().asSequence().mapNotNull { list.optJSONObject(it) }.toList()
+        val list = model.opt("video_list") ?: return null
+        val items = when (list) {
+            is JSONArray -> list.objects().map { "" to it }
+            is JSONObject -> list.keys().asSequence().mapNotNull { name -> list.optJSONObject(name)?.let { name to it } }.toList()
             else -> return null
         }
-        val rows=items.mapNotNull { item ->
-            val meta=item.optJSONObject("video_meta") ?: item
-            val encryption=item.optJSONObject("encrypt_info")
-            if(meta.str("codec_type").lowercase(Locale.ROOT) in setOf("bytevc2","bvc2")) return@mapNotNull null
-            val spade=encryption?.str("spade_a").orEmpty().ifEmpty { item.str("spade_a") }
-            val encrypted=encryption?.optBoolean("encrypt",spade.isNotEmpty()) ?: spade.isNotEmpty()
-            val method=encryption?.str("encryption_method").orEmpty()
-            if(encrypted && (spade.isEmpty() || (method.isNotEmpty() && method!="cenc-aes-ctr"))) return@mapNotNull null
-            val urls=listOf("main_url", "backup_url", "backup_url_1", "backup_url_2")
-                .mapNotNull { playbackUrl(item.str(it),model.str("key_seed")) }.distinct()
-            if (urls.isEmpty()) return@mapNotNull null
-            val height=qualityNumber(meta.str("definition").ifEmpty { meta.str("vheight").ifEmpty { meta.str("height") } })
-            Triple(height,urls,if(encrypted) spade else "")
+        val rows = items.mapNotNull { (name, item) ->
+            // 单档的地址或密钥损坏只跳过当前档位，继续寻找其它兼容资源。
+            runCatching {
+                val meta = item.optJSONObject("video_meta") ?: item
+                val encryption = item.optJSONObject("encrypt_info")
+                val codecs = listOf(item.str("codec_type"), meta.str("codec_type"), item.str("gear_des_key"))
+                    .joinToString(" ").lowercase(Locale.ROOT)
+                if (UNSUPPORTED_VIDEO_CODEC.containsMatchIn(codecs)) return@runCatching null
+                val spade = encryption?.str("spade_a").orEmpty().ifEmpty { item.str("spade_a") }
+                val encrypted = encryption?.optBoolean("encrypt", spade.isNotEmpty()) ?: spade.isNotEmpty()
+                val method = encryption?.str("encryption_method").orEmpty()
+                if (encrypted && (spade.isEmpty() || (method.isNotEmpty() && method != "cenc-aes-ctr"))) return@runCatching null
+                val urls = listOf("main_url", "play_url", "backup_url", "backup_url_1", "backup_url_2")
+                    .mapNotNull { playbackUrl(item.str(it), model.str("key_seed")) }.distinct()
+                if (urls.isEmpty()) return@runCatching null
+                val height = qualityNumber(meta.str("definition").ifEmpty {
+                    meta.str("quality_desc").ifEmpty {
+                        meta.str("vheight").ifEmpty { meta.str("height").ifEmpty { meta.str("quality").ifEmpty { name } } }
+                    }
+                })
+                Triple(height, urls, if (encrypted) MediaCrypto.deriveKey(spade) else null)
+            }.getOrNull()
         }.sortedByDescending { it.first }
-        if(rows.isEmpty() && model.has("fallback_api")) return null
-        val selected=rows.firstOrNull { it.first<=maxQuality } ?: rows.lastOrNull()
-            ?: throw UnplayableVideoException("本集片源暂不兼容，请播放下一集", "route="+model.optString(ROUTE_KEY)+" direct video_list has no supported streams")
-        val key=selected.third.takeIf { it.isNotEmpty() }?.let(MediaCrypto::deriveKey)
-        val quality=if(selected.first>0) "${selected.first}P"+(if(selected.first>maxQuality) "（兼容资源）" else "") else "自动"
-        val url=selected.second.first()
-        return StreamInfo(url,key,quality,playbackExpiry(model,url),backupUrls=selected.second.drop(1))
+        if (rows.isEmpty() && model.has("fallback_api")) return null
+        val selected = rows.firstOrNull { it.first <= maxQuality } ?: rows.lastOrNull()
+            ?: throw incompatibleVideo(model)
+        val quality = if (selected.first > 0) "${selected.first}P" + (if (selected.first > maxQuality) "（兼容资源）" else "") else "自动"
+        val url = selected.second.first()
+        return StreamInfo(url, selected.third, quality, playbackExpiry(model,url), backupUrls = selected.second.drop(1))
     }
+    /** 保留原路由和各档编码摘要，协商失败时仍能定位当前集的片源问题。 */
+    private fun incompatibleVideo(model: JSONObject): UnplayableVideoException = UnplayableVideoException(
+        "本集片源暂不兼容，请播放下一集",
+        "route=" + model.optString(ROUTE_KEY).ifEmpty { "unknown" } +
+            " lvl=" + model.optString(LEVEL_KEY).ifEmpty { "?" } +
+            " video_list=" + (model.optJSONObject("video_list")?.let(::compactVideoList) ?: "no supported streams"),
+    )
+
     /** 播放地址可以是明文、Base64 文本，或由 key_seed 保护的 Spade 地址。 */
     private fun playbackUrl(value: String, seed: String): String? {
         val raw=cleanUrl(value)
@@ -2003,7 +2061,9 @@ open class ContentRepository(
         private const val ALBUM_EPISODE_LIMIT=4_000
         // 合集分集用普通 ID 语义取址时，服务端固定回 101000 服务异常。
         private const val ALBUM_SERVICE_CODE=101000
-        // 降级模型按请求间歇出现（实测约 1/3），一次取址失败后最多再赌两轮正常模型；仍降级才报不兼容。
+        // 档位元数据和标签均排除 ByteVC2，避免误选成只有声音的资源。
+        private val UNSUPPORTED_VIDEO_CODEC = Regex("bytevc2|(^|[^a-z0-9])bvc2([^a-z0-9]|$)")
+        // 降级模型按请求间歇出现，一次取址失败后最多再取两轮正常模型；仍降级才报不兼容。
         private const val PLAYBACK_RETRY_ROUNDS=3
         private const val RETRY_BACKOFF_MS=400L
         // 电视兼容重试：固定 device_level=1，只轮换主机，所有轮次都不升到 3。
