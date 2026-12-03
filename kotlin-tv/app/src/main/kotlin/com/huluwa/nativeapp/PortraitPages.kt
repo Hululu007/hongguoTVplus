@@ -328,8 +328,8 @@ class PortraitPages(
         body.addView(head, lp())
 
         val recent = column()
-        // 与下方收藏页签保持相同的留白、标签间距和贯穿分割线，保留原有字号。
-        val recentHeading = column().apply { setPadding(edge, dp(20), edge, dp(16)) }
+        // 标题下留白与新剧日期栏一致，标签间距和贯穿分割线沿用下方收藏区。
+        val recentHeading = column().apply { setPadding(edge, dp(4), edge, dp(16)) }
         val recentHeadingRow = row()
         val recentTabs = listOf(false to "最近观看", true to "云端记录")
         val recentTabRow = row()
@@ -341,7 +341,7 @@ class PortraitPages(
             val button = text(label, 20f).apply {
                 gravity = Gravity.CENTER
                 minHeight = dp(44)
-                setPadding(dp(2), dp(10), dp(2), dp(11))
+                setPadding(dp(2), dp(8), dp(2), dp(11))
                 isFocusable = true
                 setOnClickListener { activity.selectMineHistoryTab(cloud) }
             }
