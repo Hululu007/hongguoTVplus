@@ -298,6 +298,7 @@ class MainActivity: Activity() {
     private var homeContentLogged=false
     private lateinit var library: Library
     private lateinit var accountManager: AccountManager
+    private var cloudCoverPreloadKey: Pair<Int,List<String>>?=null
     // 手机页面只读访问（PortraitPages/PortraitDetail 直接读库与账号状态）
     val phoneLibrary get() = library
     val phoneAccount get() = accountManager
@@ -779,6 +780,7 @@ class MainActivity: Activity() {
         accountManager.onAccountChanged={
             accountButton?.text=accountManager.accountLabel
             repository.feedAccount=accountManager.feedCredentials
+            preloadCloudHistoryCovers()
             // 账号状态变化后，正在展示的记录页立即重建（登录后拉取云端历史、退出后清空云端区）。
             // isLoaded 必须查：recreate()（换主题/缩放）会新建 AccountManager 并可能立刻回调，
             // 此时本机记录还在异步加载，页面一读取 state() 就会崩溃。
@@ -953,6 +955,18 @@ class MainActivity: Activity() {
         val viewId = Integer.toHexString(System.identityHashCode(view))
         RuntimeLog.add("IMG call src=$src v=$viewId focused=$focused url=…${artwork.identity(url).takeLast(20)}")
         artwork.load(view,url,if(focused) Priority.HIGH else Priority.NORMAL)
+    }
+    /** 缓存恢复后提前加载云端前八张封面，按历史卡片尺寸解码，进入页签时直接复用。 */
+    private fun preloadCloudHistoryCovers() {
+        if(!phoneLayout()) return
+        val covers=accountManager.cloudRows().asSequence()
+            .map { it.series.cover }.filter { it.isNotBlank() }.take(8).toList()
+        val width=dp(96)
+        val key=width to covers.map(artwork::identity)
+        if(cloudCoverPreloadKey==key) return
+        cloudCoverPreloadKey=key
+        if(covers.isEmpty()) return
+        artwork.preload(covers,width,(width/PortraitStyle.POSTER_ASPECT).toInt())
     }
     /** 卡片差异和图片绑定共用封面身份，CDN 临时签名变化不参与比较。 */
     fun phoneCoverIdentity(url: String): String = artwork.identity(url)
