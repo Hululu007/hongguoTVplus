@@ -328,14 +328,20 @@ class PortraitPages(
         body.addView(head, lp())
 
         val recent = column()
-        val recentHeading = row().apply { setPadding(startPadding, 0, dp(8), 0) }
+        // 与下方收藏页签保持相同的留白、标签间距和贯穿分割线，保留原有字号。
+        val recentHeading = column().apply { setPadding(edge, dp(20), edge, dp(16)) }
+        val recentHeadingRow = row()
         val recentTabs = listOf(false to "最近观看", true to "云端记录")
         val recentTabRow = row()
+        val recentIndicatorHost = FrameLayout(activity).apply {
+            addView(View(activity).apply { setBackgroundColor(PortraitStyle.outline) },
+                FrameLayout.LayoutParams(-1, dp(1), Gravity.BOTTOM))
+        }
         val recentTabViews = recentTabs.mapIndexed { index, (cloud, label) ->
-            val tab = column()
             val button = text(label, 20f).apply {
+                gravity = Gravity.CENTER
                 minHeight = dp(44)
-                setPadding(0, dp(16), 0, dp(10))
+                setPadding(dp(2), dp(10), dp(2), dp(11))
                 isFocusable = true
                 background = PortraitStyle.selectable(activity, Color.TRANSPARENT, radius = 6)
                 setOnClickListener { activity.selectMineHistoryTab(cloud) }
@@ -343,12 +349,18 @@ class PortraitPages(
             val marker = View(activity).apply {
                 background = PortraitStyle.shape(activity, PortraitStyle.accent, radius = 2)
             }
-            tab.addView(button, lp(-2, -2))
-            tab.addView(marker, lp(-1, dp(3)))
-            recentTabRow.addView(tab, lp(-2, -2).apply { if (index > 0) leftMargin = dp(22) })
+            recentTabRow.addView(button, lp(-2, -2).apply { if (index > 0) leftMargin = dp(22) })
+            recentIndicatorHost.addView(marker, FrameLayout.LayoutParams(0, dp(4), Gravity.BOTTOM))
+            // 字体加粗或尺寸变化时，指示条始终跟随实际标签宽度。
+            button.addOnLayoutChangeListener { view, _, _, _, _, _, _, _, _ ->
+                val params = marker.layoutParams as FrameLayout.LayoutParams
+                params.leftMargin = view.left
+                params.width = view.width
+                marker.layoutParams = params
+            }
             button to marker
         }
-        recentHeading.addView(recentTabRow, lp(0, -2).apply { weight = 1f })
+        recentHeadingRow.addView(recentTabRow, lp(0, -2).apply { weight = 1f })
         val clearRecent = ImageView(activity).apply {
             setImageResource(R.drawable.ic_delete)
             setColorFilter(PortraitStyle.muted)
@@ -369,7 +381,9 @@ class PortraitPages(
                 confirmation.show()
             }
         }
-        recentHeading.addView(clearRecent, lp(dp(44), dp(44)))
+        recentHeadingRow.addView(clearRecent, lp(dp(44), dp(44)))
+        recentHeading.addView(recentHeadingRow, lp())
+        recentHeading.addView(recentIndicatorHost, lp(-1, dp(4)))
         recent.addView(recentHeading, lp())
         var displayedCloud = activity.mineCloudHistorySelected
         var restoreRecentScroll = true
@@ -387,15 +401,6 @@ class PortraitPages(
         strip.viewTreeObserver.addOnScrollChangedListener {
             if (strip.isShown && !restoreRecentScroll) recentWatchScrollX[displayedCloud] = strip.scrollX
         }
-        val cloudStatus = text("", 13f, PortraitStyle.muted).apply {
-            setPadding(startPadding, dp(10), edge, dp(10))
-            setOnClickListener {
-                if (activity.phoneAccount.signedIn && !activity.phoneAccount.cloudHistoryLoading) {
-                    activity.phoneAccount.refreshHistory()
-                }
-            }
-        }
-        recent.addView(cloudStatus, lp())
         recent.addView(strip, lp())
         val emptyRecent = column().apply {
             gravity = Gravity.CENTER
@@ -463,7 +468,8 @@ class PortraitPages(
         return { _ ->
             val account = activity.phoneAccount
             val cloudSelected = activity.mineCloudHistorySelected
-            val cloudRows = if (cloudSelected && account.signedIn) account.cloudRows() else emptyList()
+            // 登录态恢复后即可展示同一账号的磁盘快照，无需等待联网验证和下载。
+            val cloudRows = if (cloudSelected) account.cloudRows() else emptyList()
             val cloudById = cloudRows.associateBy { it.series.id }
             val history = if (cloudSelected) cloudRows.map { cloud ->
                 WatchProgress(cloud.series, cloud.episodeId, cloud.episodeIndex, cloud.position, cloud.duration,
@@ -489,27 +495,26 @@ class PortraitPages(
             clearRecent.isEnabled = !cloudSelected && history.isNotEmpty()
             val problem = account.cloudHistoryError
             val fetching = account.cloudHistoryLoading
-            cloudStatus.text = if (fetching) "正在同步云端记录…" else "$problem，点击重试"
-            cloudStatus.visibility = if (cloudSelected && account.signedIn && history.isNotEmpty() &&
-                (fetching || problem.isNotBlank())) View.VISIBLE else View.GONE
-            cloudStatus.isClickable = !fetching && problem.isNotBlank()
             strip.visibility = if (history.isEmpty()) View.GONE else View.VISIBLE
             emptyRecent.visibility = if (history.isEmpty()) View.VISIBLE else View.GONE
             recentHint.text = when {
                 !cloudSelected -> "暂无最近观看"
-                !account.signedIn -> if (account.isBusy) "正在连接红果账号…" else "登录红果账号后查看云端记录"
-                fetching -> "正在同步云端记录…"
+                !account.signedIn && !account.cloudHistoryReady ->
+                    if (account.isBusy) "" else "登录红果账号后查看云端记录"
                 problem.isNotBlank() -> problem
-                !account.cloudHistoryReady -> "正在同步云端记录…"
-                else -> "暂无云端记录"
+                account.cloudHistoryReady -> "暂无云端记录"
+                else -> ""
             }
+            recentHint.visibility = if (recentHint.text.isNotEmpty()) View.VISIBLE else View.GONE
             recentAction.text = when {
                 !account.signedIn -> "登录红果账号"
                 problem.isNotBlank() -> "重新加载"
                 else -> "刷新云端记录"
             }
-            recentAction.visibility = if (cloudSelected && (!account.signedIn ||
-                (!fetching && (account.cloudHistoryReady || problem.isNotBlank())))) View.VISIBLE else View.GONE
+            recentAction.visibility = if (cloudSelected && when {
+                !account.signedIn -> !account.isBusy && !account.cloudHistoryReady
+                else -> !fetching && (account.cloudHistoryReady || problem.isNotBlank())
+            }) View.VISIBLE else View.GONE
             recentAction.isEnabled = if (account.signedIn) !fetching else !account.isBusy
             recentAction.alpha = if (recentAction.isEnabled) 1f else .5f
             if (shownHistory != history || sourceChanged) {

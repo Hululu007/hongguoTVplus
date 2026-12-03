@@ -167,6 +167,7 @@ class AccountManager(
             .build()
     private val client = CloudAccountClient(http, signer)
     private val store = AccountStore(context)
+    private val historyStore by lazy { CloudHistoryStore(context.applicationContext) }
     private val syncPrefs by lazy {
         context.applicationContext.getSharedPreferences("cloud_progress_sync_v1", Context.MODE_PRIVATE)
     }
@@ -184,6 +185,7 @@ class AccountManager(
     private var credentials: AccountCredentials? = null
     private var profile: CloudProfile? = null
     private var cloudHistory = emptyList<CloudProgress>()
+    private var historyOwnerId: String? = null
     private var historyLoaded = false
     private var historyLoading = false
     private var historyError = ""
@@ -336,6 +338,30 @@ class AccountManager(
             row.copy(series = known[row.series.id] ?: row.series.copy(title = "剧集 ${row.series.id}"))
         }.distinctBy { it.series.id }.sortedByDescending { it.updatedAt }
         historyLoaded = true
+        historyError = ""
+        persistCloudHistory()
+    }
+
+    /** 固定主线程快照后排入账号工作线程，后台写 SP 不阻塞卡片展示。 */
+    private fun persistCloudHistory() {
+        val account = credentials ?: return
+        val user = profile ?: return
+        val rows = cloudHistory
+        val token = generation
+        historyOwnerId = user.id
+        worker.execute {
+            if (token != generation) return@execute
+            runCatching { historyStore.save(account, user.id, rows) }
+                .onFailure { Log.w("HongguoTV", "保存云端记录缓存失败", it) }
+        }
+    }
+
+    private fun clearCloudHistory() {
+        cloudHistory = emptyList()
+        historyOwnerId = null
+        historyLoaded = false
+        historyLoading = false
+        historyError = ""
     }
 
     private fun flushAutoSync(immediate: Boolean = false) {
@@ -388,11 +414,22 @@ class AccountManager(
     }
 
     private fun restore() {
+        val token = generation
         worker.execute {
             val saved = runCatching { store.read() }
+            val cached = saved.getOrNull()?.let { account ->
+                runCatching { historyStore.read(account) }
+                    .onFailure { Log.w("HongguoTV", "读取云端记录缓存失败", it) }
+                    .getOrNull()
+            }
             main.post {
-                if (closed) return@post
+                if (closed || token != generation) return@post
                 credentials = saved.getOrNull()
+                cached?.let {
+                    cloudHistory = it.rows
+                    historyOwnerId = it.ownerId
+                    historyLoaded = true
+                }
                 status = when {
                     credentials != null -> "登录态已恢复，正在验证…"
                     saved.isFailure -> "登录态无法读取，请重新登录"
@@ -409,14 +446,23 @@ class AccountManager(
         if (busy || closed) return
         busy = true
         status = "正在验证登录态…"
+        val token = generation
         changed()
         worker.execute {
+            if (closed || token != generation) return@execute
             val result = runCatching { client.profile(account) }
             main.post {
-                if (closed) return@post
+                if (closed || token != generation) return@post
                 busy = false
                 result
                     .onSuccess { user ->
+                        if (historyOwnerId != null && historyOwnerId != user.id) {
+                            clearCloudHistory()
+                            worker.execute {
+                                runCatching { historyStore.clear() }
+                                    .onFailure { Log.w("HongguoTV", "清除云端记录缓存失败", it) }
+                            }
+                        }
                         profile = user
                         status = "已登录，正在读取云端历史…"
                         changed()
@@ -428,7 +474,11 @@ class AccountManager(
                         // token 过期，清除登录态
                         credentials = null
                         profile = null
-                        store.clear()
+                        clearCloudHistory()
+                        worker.execute {
+                            runCatching { store.clear(); historyStore.clear() }
+                                .onFailure { Log.w("HongguoTV", "清除过期账号缓存失败", it) }
+                        }
                         status = "登录态已过期，请重新登录"
                         changed()
                     }
@@ -456,6 +506,7 @@ class AccountManager(
                         cloudHistory = rows.distinctBy { it.series.id }
                             .sortedByDescending { it.updatedAt }
                         historyLoaded = true
+                        persistCloudHistory()
                         status = "已读取 ${cloudHistory.size} 部云端观看记录"
                         changed()
                     }
@@ -470,7 +521,8 @@ class AccountManager(
     }
 
     /** 云端观看记录（只读）：按更新时间倒序，只保留有播放进度的。 */
-    fun cloudRows(): List<CloudProgress> = cloudHistory.filter { it.position > 0 }
+    fun cloudRows(): List<CloudProgress> =
+        if (credentials == null) emptyList() else cloudHistory.filter { it.position > 0 }
 
     /** 手动同步使用最新的平台记录判定冲突，只有回读确认的进度才计入成功。 */
     fun syncLocalToCloud(onDone: (pushed: Int, skipped: Int, failed: Int) -> Unit) {
@@ -726,11 +778,12 @@ class AccountManager(
         resetAutoSync()
         credentials = next
         profile = account
-        cloudHistory = emptyList()
-        historyLoaded = false
-        historyLoading = false
-        historyError = ""
+        clearCloudHistory()
         generation++
+        worker.execute {
+            runCatching { historyStore.clear() }
+                .onFailure { Log.w("HongguoTV", "清除旧账号记录缓存失败", it) }
+        }
         status = "已登录，正在读取云端历史…"
         changed()
         toast("已登录 ${account.nickname}")
@@ -744,15 +797,12 @@ class AccountManager(
         busy = false
         credentials = null
         profile = null
-        cloudHistory = emptyList()
-        historyLoaded = false
-        historyLoading = false
-        historyError = ""
+        clearCloudHistory()
         http.dispatcher.cancelAll()
         status = "已退出账号"
         changed()
         worker.execute {
-            val result = runCatching { store.clear() }
+            val result = runCatching { store.clear(); historyStore.clear() }
             main.post { toast(if (result.isSuccess) status else "清除登录态失败，请重试退出") }
         }
     }
