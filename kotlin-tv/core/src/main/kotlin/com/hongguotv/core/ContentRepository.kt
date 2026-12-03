@@ -403,22 +403,56 @@ open class ContentRepository(
         return MobileDiscoveryParser.hot(catalogJson("$API/reading/bookapi/plan/v1/", values))
     }
 
-    /** 手机榜单使用官方动态目录，可选内容类型与子榜由服务端返回。 */
+    /** 手机榜单的联网目录只在本进程复用；动态单元编号与默认筛选均来自官方 plan。 */
+    private var mobileRankDirectory: MobileRankPage? = null
+    private val mobileRankSessionUuid = java.util.UUID.randomUUID().toString()
+
+    /** 首屏读取官方 plan，切榜使用 ChangeFilter=2，分页使用 GetMore=1。 */
+    @Synchronized
     open fun mobileRanking(contentId: String = "", boardId: String = "", cursor: MobileRankCursor? = null): MobileRankPage {
         require(cursor == null || ((contentId.isBlank() || cursor.contentId == contentId) &&
-            (boardId.isBlank() || cursor.boardId == boardId) && cursor.offset > 0 && cursor.seen.size <= 2000)) { "榜单游标已过期，请下拉刷新" }
-        val content = cursor?.contentId ?: contentId.ifBlank { "all" }
-        val board = cursor?.boardId ?: boardId
-        val values = linkedMapOf("cell_id" to RANK_CELL_ID, "tab_type" to "26", "selected_items" to content,
-            "offset" to (cursor?.offset ?: 0).toString(), "limit" to "0", "client_req_type" to "2",
-            "client_template" to "2", "unlimited_selector_change_type" to if (cursor == null) "1" else "2",
-            "user_is_login" to "0")
-        if (board.isNotBlank()) values["sub_selected_items"] = board
-        if (cursor != null) {
-            values["filter_ids"] = cursor.seen.joinToString(",")
-            if (cursor.sessionId.isNotBlank()) values["session_id"] = cursor.sessionId
+            (boardId.isBlank() || cursor.boardId == boardId) && cursor.offset > 0 &&
+            cursor.seen.size <= 2000 && cursor.context != null)) { "榜单游标已过期，请下拉刷新" }
+        val directory = mobileRankDirectory
+        val content = cursor?.contentId ?: contentId
+        val contentEntry = directory?.contents?.firstOrNull { it.id == content }
+            ?: directory?.contents?.firstOrNull { content.isBlank() && it.selected }
+        val boardEntry = contentEntry?.boards?.firstOrNull { it.id == boardId }
+            ?: contentEntry?.boards?.firstOrNull { boardId.isBlank() && it.selected }
+            ?: contentEntry?.boards?.firstOrNull().takeIf { boardId.isBlank() }
+        val board = cursor?.boardId ?: boardEntry?.id ?: boardId
+        val context = cursor?.context ?: directory?.context
+        val needsPlan = cursor == null && (context == null || contentEntry == null || boardEntry == null)
+        val values = if (needsPlan) {
+            // 空的额外筛选交由服务端选默认项，响应中的默认值随后随游标透传。
+            linkedMapOf("scene" to "10", "from" to "video_ranklist", "bookstore_tab_type" to "26",
+                "offset" to "0", "limit" to "0", "selected_items" to content, "sub_selected_items" to board,
+                "panel_selected_items" to "", "background_selected_items" to "", "user_is_login" to "0")
+        } else {
+            val activeContext = context ?: throw IOException("榜单游标已过期，请下拉刷新")
+            linkedMapOf("cell_id" to activeContext.cellId, "tab_type" to "26",
+                "selected_items" to (cursor?.contentId ?: contentEntry!!.id), "sub_selected_items" to board,
+                "offset" to (cursor?.offset ?: 0).toString(), "limit" to "0", "client_req_type" to "2",
+                "client_template" to "2", "unlimited_selector_change_type" to if (cursor == null) "2" else "1",
+                "panel_selected_items" to (if (cursor == null) boardEntry!!.panelSelectedItems else activeContext.panelSelectedItems),
+                "background_selected_items" to (if (cursor == null) boardEntry!!.backgroundSelectedItems else activeContext.backgroundSelectedItems),
+                "rank_version" to activeContext.rankVersion, "user_is_login" to "0").apply {
+                if (cursor != null) {
+                    this["session_id"] = cursor.sessionId
+                    // 官方仅在这些榜单启用已看排除，普通热播、巅峰等榜单保留原始分页顺序。
+                    this["filter_ids"] = if (cursor.contentId in setOf("ranklist_subscribe", "ranklist_must_watch", "ranklist_followed")) {
+                        cursor.seen.takeLast(200).joinToString(",")
+                    } else ""
+                }
+                activeSigner.profile().params["resolution"]?.substringBefore('*')?.toIntOrNull()
+                    ?.takeIf { it > 0 }?.let { this["screen_width_px"] = it.toString() }
+            }
         }
-        return MobileDiscoveryParser.rank(catalogJson("$API/reading/bookapi/bookmall/cell/change/v1/", values), content, board, cursor)
+        values["session_uuid"] = mobileRankSessionUuid
+        val path = if (needsPlan) "plan/v1/" else "bookmall/cell/change/v1/"
+        val result = MobileDiscoveryParser.rank(catalogJson("$API/reading/bookapi/$path", values), content, board, cursor, directory)
+        mobileRankDirectory = result.copy(items = emptyList(), cursor = null)
+        return result
     }
     /** 官方榜单每页固定约 10 部；每批沿游标最多取 2 页，逐页展示，目标约 20 部。 */
     fun mobileRankingBatch(
@@ -2070,7 +2104,7 @@ open class ContentRepository(
         // 平台在 level=3 下会把整集下发成 bytevc2，电视无法解码，不能作为首轮参数。
         private val RETRY_PLANS=listOf(1 to true, 1 to false)
         private const val LEVEL_KEY="__level"
-        // 短剧榜单页面的书城 cell：电视与手机排行榜共用同一份官方目录。
+        // 电视榜单兼容入口使用的书城单元；手机榜单从官方 plan 读取动态编号。
         private const val RANK_CELL_ID="7470092475068071998"
         fun extractRouter(html: String): JSONObject {
             val marker=html.indexOf("_ROUTER_DATA"); if(marker<0) throw IOException("页面没有内容数据")

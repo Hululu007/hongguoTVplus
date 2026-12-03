@@ -12,12 +12,23 @@ data class HotSearchItem(val series: Series, val position: Int)
 data class HotSearchTopic(val title: String, val query: String, val heat: String)
 data class HotSearchBoard(val name: String, val items: List<HotSearchItem>, val topics: List<HotSearchTopic>)
 data class HotSearchPage(val guesses: List<HotSearchItem>, val boards: List<HotSearchBoard>)
-data class MobileRankBoard(val id: String, val name: String, val selected: Boolean)
+data class MobileRankBoard(
+    val id: String, val name: String, val selected: Boolean,
+    val panelSelectedItems: String = "", val backgroundSelectedItems: String = "",
+)
 data class MobileRankContent(val id: String, val name: String, val selected: Boolean, val boards: List<MobileRankBoard>)
+/** 官方动态单元、榜单版本和默认筛选共同组成分页上下文，不跨进程保存。 */
+data class MobileRankContext(
+    val cellId: String, val rankVersion: String = "",
+    val panelSelectedItems: String = "", val backgroundSelectedItems: String = "",
+)
 /** 游标仅可续接所属内容和榜单，记录已展示 ID，避免平台分页重复返回。 */
-data class MobileRankCursor(val contentId: String, val boardId: String, val offset: Int, val sessionId: String, val seen: List<String>)
+data class MobileRankCursor(
+    val contentId: String, val boardId: String, val offset: Int, val sessionId: String, val seen: List<String>,
+    val context: MobileRankContext? = null,
+)
 data class MobileRankPage(val contents: List<MobileRankContent>, val contentId: String, val boardId: String,
-    val items: List<Series>, val cursor: MobileRankCursor?)
+    val items: List<Series>, val cursor: MobileRankCursor?, val context: MobileRankContext? = null)
 
 internal object MobileDiscoveryParser {
     private val idPattern = Regex("[0-9]{1,30}")
@@ -60,39 +71,98 @@ internal object MobileDiscoveryParser {
         return HotSearchPage(guesses.distinctBy { it.series.id }, boards.distinctBy { it.name })
     }
 
-    /** 榜单目录：内容类型与各自的子榜。演员榜列的是人而不是剧，故不纳入。 */
+    /** 榜单目录保留两级入口；额外面板与历史筛选沿用官方默认选项。 */
     internal fun rankContents(cell: JSONObject): List<MobileRankContent> =
-        cell.optJSONObject("cell_selector")?.optJSONObject("outer_row")?.optJSONArray("items")?.objects().orEmpty().mapNotNull { item ->
+        selectorItems(cell.optJSONObject("cell_selector")).mapNotNull { item ->
             val id = item.str("selector_item_id")
-            val boards = item.optJSONObject("sub_cell_selector")?.optJSONObject("outer_row")?.optJSONArray("items")?.objects().orEmpty()
-                .mapNotNull { b -> b.str("selector_item_id").takeIf { it.isNotBlank() }?.let { MobileRankBoard(it, b.str("show_name"), b.optBoolean("is_selected")) } }
+            val boards = selectorItems(item.optJSONObject("sub_cell_selector")).mapNotNull board@ { board ->
+                val boardId = board.str("selector_item_id").takeIf { it.isNotBlank() } ?: return@board null
+                MobileRankBoard(boardId, board.str("show_name"), board.optBoolean("is_selected"),
+                    defaultSelection(board.optJSONObject("panel_selector"), fallbackToFirst = true),
+                    defaultSelection(board.optJSONObject("background_selector")))
+            }
             if (id.isBlank() || boards.isEmpty() || item.str("show_name").contains("演员")) null
             else MobileRankContent(id, item.str("show_name"), item.optBoolean("is_selected"), boards)
         }
 
-    fun rank(root: JSONObject, requestedContent: String, requestedBoard: String, previous: MobileRankCursor?): MobileRankPage {
-        val data = root.optJSONObject("data") ?: throw IOException("排行榜数据暂不可用")
-        val cell = data.optJSONObject("cell_view") ?: throw IOException("排行榜目录暂不可用")
-        val contents = rankContents(cell)
-        val selectedContent = contents.firstOrNull { it.selected }
+    private fun selectorItems(selector: JSONObject?): List<JSONObject> {
+        val outer = selector?.optJSONObject("outer_row")?.optJSONArray("items")?.objects().orEmpty()
+        return outer.ifEmpty { selector?.optJSONArray("inner_rows")?.objects().orEmpty()
+            .flatMap { it.optJSONArray("items")?.objects().orEmpty() } }.distinctBy { it.str("selector_item_id") }
+    }
+
+    private fun defaultSelection(selector: JSONObject?, fallbackToFirst: Boolean = false): String {
+        val rows = selector?.optJSONArray("inner_rows")?.objects().orEmpty()
+            .flatMap { it.optJSONArray("items")?.objects().orEmpty() }
+        val selected = rows.filter { it.optBoolean("is_selected") }
+        // 官方面板没有选中项时取首项；榜单历史没有选中项时保持空值，由服务端决定。
+        return selected.ifEmpty { if (fallbackToFirst) rows.take(1) else emptyList() }
+            .map { it.str("selector_item_id") }.filter { it.isNotBlank() }.distinct().joinToString(",")
+    }
+
+    fun rank(
+        root: JSONObject, requestedContent: String, requestedBoard: String, previous: MobileRankCursor?,
+        directory: MobileRankPage? = null,
+    ): MobileRankPage {
+        val planCells = root.optJSONArray("data")?.objects()
+        val data = if (planCells != null) root else root.optJSONObject("data")
+            ?: throw IOException("排行榜数据暂不可用")
+        val cell = if (planCells != null) {
+            planCells.firstOrNull { it.optInt("show_type") == 505 && it.has("cell_selector") }
+                ?: planCells.firstOrNull { it.has("cell_selector") }
+        } else data.optJSONObject("cell_view")
+        if (cell == null) throw IOException("排行榜目录暂不可用")
+        val incoming = rankContents(cell)
+        val contents = incoming.ifEmpty { directory?.contents.orEmpty() }
+        val selectedContent = incoming.firstOrNull { it.selected }
             ?: contents.firstOrNull { it.id == requestedContent } ?: contents.firstOrNull()
         val content = selectedContent?.id ?: requestedContent.ifBlank { "all" }
-        val board = selectedContent?.boards?.firstOrNull { it.selected }?.id
-            ?: selectedContent?.boards?.firstOrNull { it.id == requestedBoard }?.id
-            ?: selectedContent?.boards?.firstOrNull()?.id ?: requestedBoard
-        val items = cell.optJSONArray("cell_data")?.objects().orEmpty().flatMap { it.optJSONArray("video_data")?.objects().orEmpty() }.mapNotNull { row ->
+        val selectedBoard = selectedContent?.boards?.firstOrNull { incoming.isNotEmpty() && it.selected }
+            ?: selectedContent?.boards?.firstOrNull { it.id == requestedBoard }
+            ?: selectedContent?.boards?.firstOrNull { it.selected } ?: selectedContent?.boards?.firstOrNull()
+        val board = selectedBoard?.id ?: requestedBoard
+        if (previous != null && (content != previous.contentId || board != previous.boardId)) {
+            throw IOException("榜单已切换，请下拉刷新")
+        }
+        val oldContext = previous?.context ?: directory?.context
+        val cellId = cell.str("cell_id").takeUnless { it.isBlank() || it == "0" }
+            ?: cell.str("cell_id_str").takeUnless { it.isBlank() || it == "0" }
+            ?: oldContext?.cellId.orEmpty()
+        if (!idPattern.matches(cellId) || cellId == "0") throw IOException("排行榜会话已失效，请下拉刷新")
+        val sameSelection = previous != null && content == previous.contentId && board == previous.boardId
+        val context = MobileRankContext(cellId,
+            data.str("rank_version").ifBlank { cell.str("rank_version") }.ifBlank { oldContext?.rankVersion.orEmpty() },
+            selectedBoard?.panelSelectedItems ?: (if (sameSelection) oldContext?.panelSelectedItems.orEmpty() else ""),
+            selectedBoard?.backgroundSelectedItems ?: (if (sameSelection) oldContext?.backgroundSelectedItems.orEmpty() else ""))
+        // 官方每个榜单卡片只取首条作品，并按卡片类型排除人物、推荐模块等内容。
+        val items = cell.optJSONArray("cell_data")?.objects().orEmpty().mapNotNull { card ->
+            if (card.optInt("show_type") !in setOf(505, 526, 649)) return@mapNotNull null
+            val row = card.optJSONArray("video_data")?.optJSONObject(0) ?: return@mapNotNull null
             val id = row.str("series_id"); val title = seriesTitle(row.str("title"))
             if (id == "0" || !idPattern.matches(id) || title.isBlank()) return@mapNotNull null
             val count = row.optInt("episode_cnt")
-            Series(id, title, cleanUrl(row.str("cover")), badge = row.optJSONObject("rec_text_item")?.str("RecommendText").orEmpty()
-                .ifBlank { if (count > 0) "全 $count 集" else "" })
+            val info = row.optJSONArray("secondary_info_list")?.objects().orEmpty()
+                .map { it.str("content") }.filter { it.isNotBlank() }.joinToString(" · ")
+            Series(id, title, cleanUrl(row.str("cover")), row.str("video_desc"),
+                row.optJSONObject("rec_text_item")?.str("RecommendText").orEmpty()
+                    .ifBlank { info }.ifBlank { if (count > 0) "$count 集" else "" },
+                release = ReleaseSchedule.fromSeries(row), contentType = row.optInt("content_type"),
+                seasonIndex = row.optInt("season_index").coerceAtLeast(0))
         }.distinctBy { it.id }
-        val offset = data.optInt("next_offset")
+        // plan 的分页字段在榜单单元内；cell/change 的分页字段在 data 内。
+        val pagination = if (planCells != null) cell else data
+        val offset = pagination.optInt("next_offset")
         val seen = (previous?.seen.orEmpty() + items.map { it.id }).distinct()
-        val next = if (data.optBoolean("has_more") && items.isNotEmpty() && offset > (previous?.offset ?: 0) &&
+        val next = if (pagination.optBoolean("has_more") && items.isNotEmpty() && offset > (previous?.offset ?: 0) &&
             seen.size > previous?.seen.orEmpty().size && seen.size < 2000) {
-            MobileRankCursor(content, board, offset, data.str("session_id").ifBlank { previous?.sessionId.orEmpty() }, seen)
+            MobileRankCursor(content, board, offset,
+                pagination.str("session_id").ifBlank { previous?.sessionId.orEmpty() }, seen, context)
         } else null
-        return MobileRankPage(contents, content, board, items, next)
+        val resolvedContents = contents.map { entry ->
+            entry.copy(selected = entry.id == content, boards = if (entry.id == content) {
+                entry.boards.map { it.copy(selected = it.id == board) }
+            } else entry.boards)
+        }
+        return MobileRankPage(resolvedContents, content, board, items, next, context)
     }
 }

@@ -23,13 +23,16 @@ object MobileRankSnapshot {
 
     fun retain(page: MobileRankPage): MobileRankPage = page.copy(
         contents = page.contents.take(MAX_CONTENTS).map { content ->
-            content.copy(name = cleanText(content.name, 100), boards = content.boards.take(MAX_SUB_BOARDS).map { board -> board.copy(name = cleanText(board.name, 100)) })
+            content.copy(name = cleanText(content.name, 100), boards = content.boards.take(MAX_SUB_BOARDS).map { board ->
+                board.copy(name = cleanText(board.name, 100), panelSelectedItems = "", backgroundSelectedItems = "")
+            })
         },
         items = page.items.distinctBy { it.id }.take(MAX_ITEMS).map { series ->
             series.copy(title = cleanText(series.title, 200), cover = cleanText(series.cover, 2048), description = cleanText(series.description, 500),
                 badge = cleanText(series.badge, 200), tags = cleanText(series.tags, 200))
         },
         cursor = null,
+        context = null,
     )
 
     fun encode(page: MobileRankPage, now: Long): String {
@@ -73,7 +76,9 @@ object MobileRankSnapshot {
         val items = (0 until rows.length()).map { index ->
             val row = rows.getJSONObject(index)
             Series(row.text("id", 30).also { require(seriesId.matches(it)) }, row.text("title", 200).also { require(it.isNotBlank()) },
-                row.text("cover", 2048), row.text("description", 500), row.text("badge", 200), row.text("tags", 200))
+                row.text("cover", 2048), row.text("description", 500), row.text("badge", 200), row.text("tags", 200),
+                row.optJSONObject("release")?.let { ReleaseSchedule.fromJson(it) },
+                row.optInt("contentType").coerceAtLeast(0), row.optInt("seasonIndex").coerceAtLeast(0))
         }
         require(items.distinctBy { it.id }.size == items.size)
         val page = MobileRankPage(directory, contentId, boardId, items, null)
