@@ -314,9 +314,13 @@ class CloudAccountClient(private val http: OkHttpClient, private val signer: Rem
                 skipped += row
                 continue
             }
-            // 请求超时也可能已写入，最终统一按平台回读结果判断。
-            runCatching { upload(credentials, row, row.episodeCount) }
             attempted += row
+        }
+        // 接口的 books 支持批量记录，避免手动同步时逐部等待签名和网络往返。
+        attempted.chunked(20).forEach { batch ->
+            checkActive()
+            // 请求超时也可能已写入，最终统一按平台回读结果判断。
+            runCatching { uploadProgress(credentials, batch) }
         }
         val uploaded = mutableListOf<CloudProgress>()
         var unconfirmed: List<CloudProgress> = attempted
@@ -340,32 +344,40 @@ class CloudAccountClient(private val http: OkHttpClient, private val signer: Rem
     }
 
     fun upload(credentials: AccountCredentials, progress: CloudProgress, episodeCount: Int) {
-        require(
-            progress.series.id.matches(Regex("[0-9]{1,30}")) &&
-                progress.episodeId.matches(Regex("[0-9]{1,30}"))
-        )
-        val entry =
-            JSONObject()
-                .put("book_id", progress.series.id)
-                .put("item_id", progress.episodeId)
-                .put("vid_index", progress.episodeIndex + 1)
-                .put("current_play_time", progress.position.coerceAtLeast(0))
-                .put("current_total_time", progress.duration.coerceAtLeast(0))
-                .put("episode_count", episodeCount)
-                .put("read_timestamp_ms", progress.updatedAt)
-                .put("book_type", 2)
-                .put(
-                    "progress_rate",
-                    if (progress.duration > 0)
-                        (progress.position.toDouble() / progress.duration)
-                            .coerceIn(0.0, 1.0)
-                            .toString()
-                    else "0",
-                )
-                .put("player_cumulative_total_duration", progress.position.coerceAtLeast(0))
+        uploadProgress(credentials, listOf(progress.copy(episodeCount = episodeCount)))
+    }
+
+    private fun uploadProgress(credentials: AccountCredentials, rows: List<CloudProgress>) {
+        val books = JSONArray()
+        rows.forEach { progress ->
+            require(
+                progress.series.id.matches(Regex("[0-9]{1,30}")) &&
+                    progress.episodeId.matches(Regex("[0-9]{1,30}"))
+            )
+            books.put(
+                JSONObject()
+                    .put("book_id", progress.series.id)
+                    .put("item_id", progress.episodeId)
+                    .put("vid_index", progress.episodeIndex + 1)
+                    .put("current_play_time", progress.position.coerceAtLeast(0))
+                    .put("current_total_time", progress.duration.coerceAtLeast(0))
+                    .put("episode_count", progress.episodeCount)
+                    .put("read_timestamp_ms", progress.updatedAt)
+                    .put("book_type", 2)
+                    .put(
+                        "progress_rate",
+                        if (progress.duration > 0)
+                            (progress.position.toDouble() / progress.duration)
+                                .coerceIn(0.0, 1.0)
+                                .toString()
+                        else "0",
+                    )
+                    .put("player_cumulative_total_duration", progress.position.coerceAtLeast(0))
+            )
+        }
         val body =
             JSONObject()
-                .put("books", JSONArray().put(entry))
+                .put("books", books)
                 .put("write_mode", 1)
                 .toString()
                 .toByteArray()

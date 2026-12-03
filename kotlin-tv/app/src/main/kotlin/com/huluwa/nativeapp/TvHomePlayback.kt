@@ -38,7 +38,6 @@ internal class TvHomePlayback(
     private val speed: () -> Float,
     private val autoNext: () -> Boolean,
     private val progress: (String) -> WatchProgress?,
-    private val save: (WatchProgress, Boolean) -> Unit,
     private val status: (State) -> Unit,
     private val onPreviewAspectRatio: (Float?) -> Unit,
     private val screenOn: (Boolean) -> Unit,
@@ -68,6 +67,9 @@ internal class TvHomePlayback(
     private var ended = false
     private var pendingStart: Runnable? = null
     private var pendingEpisode: Pair<Int, Long>? = null
+    /** 首页试播仅保留会话内的位置，不写入本机历史或云端。 */
+    private val previewProgress = linkedMapOf<String, WatchProgress>()
+    private fun rememberedProgress(id: String) = previewProgress[id] ?: progress(id)
     private var currentState: State? = null
     /** 换剧预取池：prepare 完成的下一部剧（流 + 详情），按右命中即零网络切换。 */
     private class Prepared(val remote: RemoteVideo, val data: Detail, val episodeId: String) {
@@ -120,7 +122,7 @@ internal class TvHomePlayback(
     private val checkpointTick = object : Runnable {
         override fun run() {
             if (closed || !active) return
-            if (player?.isPlaying == true) checkpoint(syncNow = false)
+            if (player?.isPlaying == true) checkpoint()
             main.postDelayed(this, 5_000)
         }
     }
@@ -186,7 +188,7 @@ internal class TvHomePlayback(
 
     /** 换剧取池：无进度直接用；有进度则须池内正是未看完的那一集，命中后带位置续播；其余走正常加载。 */
     private fun takePooledFor(next: Series): Prepared? {
-        val remembered = progress(next.id) ?: return takePooled(next.id)
+        val remembered = rememberedProgress(next.id) ?: return takePooled(next.id)
         if (remembered.completed) return null
         val hit = takePooled(next.id) ?: return null
         if (hit.episodeId != remembered.episodeId) { releasePrepared(hit); return null }
@@ -264,8 +266,8 @@ internal class TvHomePlayback(
         publish("播放已暂停 · 确定继续")
     }
 
-    /** 点击卡片时移交的试播流：只携带集 ID、流实例与清晰度，详情数据一律由全量接口重新获取。 */
-    internal class TrialHandoff(val episodeId: String, val video: RemoteVideo, val qualityNumber: Int, val capturedAt: Long)
+    /** 点击卡片时移交试播流和当前位置，详情数据一律由全量接口重新获取。 */
+    internal class TrialHandoff(val episodeId: String, val video: RemoteVideo, val qualityNumber: Int, val capturedAt: Long, val position: Long)
 
     /** 对齐参考项目 currentPlayback：仅正在实际播放（未失败/未暂停/未播完/有进度）时才移交流，
      *  供点击进详情后把已备好的流预置给播放页，详情与分集仍走全量请求。 */
@@ -276,7 +278,7 @@ internal class TvHomePlayback(
         if (p.currentPosition <= 0) return null
         if (episodeId.isBlank() || detail?.series?.id != id) return null
         val current = video ?: return null
-        return TrialHandoff(episodeId, current, quality(), android.os.SystemClock.elapsedRealtime())
+        return TrialHandoff(episodeId, current, quality(), android.os.SystemClock.elapsedRealtime(), p.currentPosition)
     }
 
     private fun schedule(delay: Long = 60) {
@@ -293,7 +295,7 @@ internal class TvHomePlayback(
         val request = RequestScope(30_000)
         scope = request
         val cached = detail
-        val remembered = progress(selected.id)
+        val remembered = rememberedProgress(selected.id)
         val explicit = pendingEpisode
         val maxQuality = quality()
         task = worker.submit {
@@ -499,7 +501,7 @@ internal class TvHomePlayback(
         episodeIndex = hit.data.episodes.indexOf(hit.episodeId).coerceAtLeast(0)
         episodeId = hit.episodeId
         pendingEpisode = null
-        val resume = progress(hit.data.series.id)
+        val resume = rememberedProgress(hit.data.series.id)
             ?.takeIf { !it.completed && it.episodeId == hit.episodeId }?.position ?: 0L
         try { prepare(hit.remote, resume, hit) }
         catch (_: Exception) { hit.remote.close(); showFailure() }
@@ -515,7 +517,7 @@ internal class TvHomePlayback(
 
     /** 有观看记录的剧换过去会续播或跳到下一集，position=0 的第一集预取用不上，跳过。 */
     private fun hasResume(id: String) =
-        progress(id)?.let { it.completed || it.episodeIndex > 0 || it.position > 0 } == true
+        rememberedProgress(id)?.let { it.completed || it.episodeIndex > 0 || it.position > 0 } == true
 
     /** 池保留「前一部 + 后三部」；入池超过 90 秒视为陈旧一并淘汰（对齐参考项目 trimCache）。 */
     private fun trimPool() {
@@ -709,7 +711,7 @@ internal class TvHomePlayback(
         if (next != currentState) { currentState = next; status(next) }
     }
 
-    fun checkpoint(completed: Boolean = ended, syncNow: Boolean = true) {
+    private fun checkpoint(completed: Boolean = ended) {
         val data = detail ?: return
         val p = player ?: return
         if (!firstFrame || episodeId.isBlank() || p.currentMediaItem?.mediaId != episodeId || failed) return
@@ -717,7 +719,9 @@ internal class TvHomePlayback(
         val position = if (completed && duration > 0) duration else p.currentPosition.coerceAtLeast(0)
         if (position < 1_000 && !completed) return
         pendingEpisode = episodeIndex to position
-        save(WatchProgress(data.series, episodeId, episodeIndex, position, duration, completed, System.currentTimeMillis()), syncNow)
+        previewProgress.remove(data.series.id)
+        previewProgress[data.series.id] = WatchProgress(data.series, episodeId, episodeIndex, position, duration, completed, System.currentTimeMillis())
+        if (previewProgress.size > 40) previewProgress.remove(previewProgress.keys.first())
     }
 
     private fun showFailure() {
@@ -753,7 +757,7 @@ internal class TvHomePlayback(
         cancelLoad(); cancelPrefetchTask(); dropNextEpisode()
         main.removeCallbacks(checkpointTick); main.removeCallbacks(prefetchTick)
         clearStream()
-        pool.values.forEach { it.remote.close() }; pool.clear()
+        pool.values.forEach { it.remote.close() }; pool.clear(); previewProgress.clear()
         surface.setKeepContentOnPlayerReset(false); surface.player = null
         preloadManager?.release(); preloadManager = null
         player?.release(); player = null

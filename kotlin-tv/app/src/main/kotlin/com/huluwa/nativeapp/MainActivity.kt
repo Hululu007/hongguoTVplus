@@ -371,7 +371,6 @@ class MainActivity: Activity() {
         private fun changed() { main.post { if(!networkAvailable()) cancelPrefetch(); if(foreground && screen=="player" && playError && autoRecovery) scheduleRecovery() } }
         override fun onAvailable(network: Network) {
             changed()
-            main.post { if (activityInitialized) accountManager.retryAutoSync() }
         }
         override fun onLost(network: Network) { changed() }
         override fun onCapabilitiesChanged(network: Network,capabilities: NetworkCapabilities) { changed() }
@@ -566,6 +565,8 @@ class MainActivity: Activity() {
     private var historyManage: View?=null
     private var historySync: View?=null
     private var historyRefresh: View?=null
+    private var historyRefreshLoading: ButtonLoadingIndicator?=null
+    private var historySyncLoading: ButtonLoadingIndicator?=null
     /** 云端记录卡片点击后的续播进度：只用于起播，落地仍由播放中的 saveProgress 写本机。 */
     private var pendingCloudResume: CloudProgress?=null
     /** 设置页重建后要恢复焦点的设置项标签前缀。 */
@@ -776,6 +777,7 @@ class MainActivity: Activity() {
         accountManager=AccountManager(this,library,repository.activeSigner)
         // 登录后推荐走账号个性化口径（74332 签名 + Cookie），退出回到游客票据。
         repository.feedAccount=accountManager.feedCredentials
+        accountManager.onSyncStateChanged=::refreshHistoryActionButtons
         accountManager.onAccountChanged={
             accountButton?.text=accountManager.accountLabel
             repository.feedAccount=accountManager.feedCredentials
@@ -918,8 +920,7 @@ class MainActivity: Activity() {
             if(!isDestroyed) { libraryLoadError=problem; if(foreground) showLibraryError(problem) }
         }) {
             if(isDestroyed || isFinishing) return@loadAsync
-            // 本机记录就绪后恢复未完成的账号同步，并按偏好异步创建缓存池。
-            accountManager.resumeAutoSync()
+            // 本机记录就绪后，按偏好异步创建缓存池。
             applyEpisodeCacheSetting()
             if(!isDestroyed && foreground) {
                 // 手机竖屏使用手机首页，电视与横屏使用电视目录。
@@ -1012,6 +1013,7 @@ class MainActivity: Activity() {
         nav.clear(); segmentFirst=null; typeButtons.clear(); searchInput=null; searchButton=null; searchActions.clear()
         azFirst=null; azLastRow.clear(); suggestRow=null; suggestFirst=null; cancelSearchSuggestions(); main.removeCallbacks(pendingSuggest)
         suggestVertical=false; searchBody=null; keyboardKeys=emptyMap(); keyboardRows=emptyList(); historyFirst=null; historyItems=emptyList(); suggestScrollRef=null; resultFirstCard=null
+        historyRefreshLoading=null; historySyncLoading=null
         historyManage=null; historySync=null; historyRefresh=null; rankSwitch=null; rankRefresh=null; rankSubtitle=null; genreButton=null; genreClear=null; collectionBack=null; favoriteBadges.clear()
         favoriteStatus=null; favoriteCheck=null; favoriteFilterFirst=null; favoriteFilterButtons=emptyList(); homeUpdates=null; resumeCards.clear()
         favoriteSortFirst=null; favoriteSortButtons=emptyList(); favoriteSelectAll=null; favoriteRemove=null; favoriteManageButton=null
@@ -1574,12 +1576,11 @@ class MainActivity: Activity() {
                         accountManager.refreshHistory {
                             historyRefresh?.takeIf { it.isAttachedToWindow }?.requestFocus()
                         }
-                        main.postDelayed({ historyRefresh?.takeIf { it.isAttachedToWindow }?.requestFocus() }, 600)
                     }
                 }.apply {
                     id=View.generateViewId()
                     nextFocusUpId=nav[TvCatalogHeader.normalize(tab)].id
-                    if(accountManager.isBusy) { isEnabled=false; alpha=.4f }
+                    historyRefreshLoading=ButtonLoadingIndicator(this,"刷新云端记录","刷新中…",accent)
                 }
                 // 手动同步：本机记录推到云端；云端记录只读，不在这里提供删除
                 historySync=addButton(heading,"同步到云端") {
@@ -1598,8 +1599,9 @@ class MainActivity: Activity() {
                 }.apply {
                     id=View.generateViewId()
                     nextFocusUpId=nav[TvCatalogHeader.normalize(tab)].id
-                    if(accountManager.isBusy) { isEnabled=false; alpha=.4f }
+                    historySyncLoading=ButtonLoadingIndicator(this,"同步到云端","同步中…",accent)
                 }
+                refreshHistoryActionButtons()
             }
             if(tab==4 && library.history().isNotEmpty()) {
                 historyManage=addButton(heading,"管理记录") {
@@ -2315,6 +2317,11 @@ class MainActivity: Activity() {
             frame.addView(hint,FrameLayout.LayoutParams(-1,-2))
         }
     }
+    /** 账号上传开始后立即更新按钮，保持当前页面和遥控器焦点。 */
+    private fun refreshHistoryActionButtons() {
+        historyRefreshLoading?.update(accountManager.cloudHistoryLoading,enabled=!accountManager.isBusy)
+        historySyncLoading?.update(accountManager.localSyncInProgress,enabled=!accountManager.isBusy && !accountManager.cloudHistoryLoading)
+    }
     private fun selectionStatus(series: Series): String {
         val progress=library.progress(series.id)
         return listOf(if(library.favorite(series.id)) library.favoriteActionLabel(series) else "",if(library.queued(series.id)) "稍后看" else "",
@@ -2326,7 +2333,6 @@ class MainActivity: Activity() {
         // 首页改由 Hero 展示当前焦点剧集（图、剧名、进度），不再额外占用一行文字预览
         val home=HomeScreen(this,top,::loadCover,{ _, _-> },
             { item,resume ->
-                homePlayback?.checkpoint()
                 val trial=homePlayback?.currentPlayback(item.id)
                 openDetail(item,resume,trial=if(resume) trial else null)
             },::quickActions,{ catalogFocus=it })
@@ -2365,12 +2371,12 @@ class MainActivity: Activity() {
             body.post { android.util.Log.i("HongguoTV","Home displayed cached=$homeFromCache elapsedMs=${android.os.SystemClock.elapsedRealtime()-started}") }
         }
     }
-    /** 首页使用独立的单路播放器；离开首页时先记录进度再释放，全集可接着播放。 */
+    /** 首页使用独立的单路播放器；试播进度仅留在首页会话内，进入正式播放后才记录历史。 */
     private fun startTvHomePlayback(home: HomeScreen) {
         stopTvHomePlayback()
         val playback=TvHomePlayback(this,{ repository },
             quality={ library.maxQuality },speed={ library.playbackSpeed },autoNext={ library.autoNext },
-            progress=library::progress,save={ progress,syncNow -> if(library.isLoaded) library.save(progress,syncNow) },
+            progress=library::progress,
             status={ state -> if(homeScreen===home) home.showPreview(state.seriesId,state.label,state.showCover,state.playing,state.failed) },
             onPreviewAspectRatio={ ratio -> if(homeScreen===home) home.setPreviewAspectRatio(ratio) },
             screenOn={ playing -> homePreviewScreenOn=playing && foreground; refreshScreenOn() },
@@ -3753,11 +3759,18 @@ class MainActivity: Activity() {
                 return@loaded
             }
             val cloudResume=pendingCloudResume.takeIf { it?.series?.id==result.series.id }; pendingCloudResume=null
+            // 试播位置只用于本次起播，正式播放后的检查点才进入观看历史。
+            val trialResume=trial?.takeIf {
+                it.qualityNumber==effectiveQuality() &&
+                    android.os.SystemClock.elapsedRealtime()-it.capturedAt in 0..15_000
+            }?.let { handoff ->
+                result.episodes.indexOf(handoff.episodeId).takeIf { it>=0 }?.let { ResumeTarget(it,handoff.position) }
+            }
             val target=if(cloudResume!=null) {
                 // 云端进度续播：episodeId 对不上（换源/集数更新）时退回云端记录的集号；不写本机记录，起播后自然落本机
                 val index=result.episodes.indexOf(cloudResume.episodeId).takeIf { it>=0 } ?: cloudResume.episodeIndex.coerceIn(0,result.episodes.lastIndex)
                 ResumeTarget(index,cloudResume.position.coerceAtLeast(0))
-            } else {
+            } else if(trialResume!=null) trialResume else {
                 val progress=library.progress(result.series.id)
                 ResumePlayback.target(result.episodes,progress?.episodeId,progress?.position ?: 0,progress?.completed==true)
             }
