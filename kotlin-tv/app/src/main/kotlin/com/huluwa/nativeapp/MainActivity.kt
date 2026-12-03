@@ -7042,8 +7042,12 @@ class MainActivity: Activity() {
                 "search" -> portraitPages.search(feedScroll,::runPhoneSearch)
                 else -> null
             }
+            // 收藏和预约逐项检查可能持续较久，刷新圈最多显示三秒，后续进度在页内展示。
             refreshLayout=PortraitUi.RefreshLayout(this,feedScroll,::refreshPortraitFeed,
-                maxDurationMillis=if(phoneTab=="home") 3_000L else 0L)
+                maxDurationMillis=when(phoneTab) {
+                    "home", "mine", "fav" -> 3_000L
+                    else -> 0L
+                })
             content.addView(refreshLayout ?: feedScroll,lp(-1,0).apply { weight=1f })
         }
         update?.invoke(phoneHomeLoading)

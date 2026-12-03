@@ -541,7 +541,8 @@ class PortraitPages(
                 else -> activity.phoneLibrary.availableFavorites()
             }
             updateStatus.text = activity.phoneFavoriteUpdateStatus
-            updateStatus.visibility = if (reservationsSelected && favorites.isNotEmpty()) View.VISIBLE else View.GONE
+            // 刷新圈收起后，收藏和预约仍显示逐项检查进度与最终结果。
+            updateStatus.visibility = if (!offlineSelected && favorites.isNotEmpty()) View.VISIBLE else View.GONE
             tabButtons.forEachIndexed { index, button ->
                 val selected = index == selectedTab
                 button.isSelected = selected
