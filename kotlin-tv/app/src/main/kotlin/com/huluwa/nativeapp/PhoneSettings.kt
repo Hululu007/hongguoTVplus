@@ -249,9 +249,6 @@ class PhoneSettings(private val activity: MainActivity) {
         addRow(group, toggleRow("自动同步观看进度到红果", { account.autoSyncEnabled }) {
             account.autoSyncEnabled = !account.autoSyncEnabled
         })
-        group.addView(text("登录后每 1 分钟同步，暂停、切集和退出播放时立即同步。", 12f, secondaryColor).apply {
-            setPadding(dp(16), 0, dp(16), dp(14))
-        }, lp())
         parent.addView(group, lp().apply { bottomMargin = dp(24) })
     }
 

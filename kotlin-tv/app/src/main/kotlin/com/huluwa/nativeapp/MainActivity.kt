@@ -2933,9 +2933,6 @@ class MainActivity: Activity() {
             accountManager.autoSyncEnabled=!accountManager.autoSyncEnabled
             autoSyncButton.text=autoSyncLabel()
         }
-        device.addView(text("登录红果账号后生效，每 1 分钟同步；暂停、切集和退出播放时立即同步。",12f,muted).apply {
-            setPadding(dp(20),0,dp(18),dp(12))
-        })
         lateinit var hidden: TextView
         hidden=setting(device,"恢复隐藏推荐  ·  ${library.hidden().size} 部") {
             library.unhideAll(); hidden.text="恢复隐藏推荐  ·  0 部"; Toast.makeText(this,"热门推荐已恢复",Toast.LENGTH_SHORT).show()
