@@ -359,7 +359,10 @@ class MainActivity: Activity() {
     private val networkCallback=object: ConnectivityManager.NetworkCallback() {
         // 只在真正断网时取消预取：移动网络同样允许缓存，不再按计费网络停用
         private fun changed() { main.post { if(!networkAvailable()) cancelPrefetch(); if(foreground && screen=="player" && playError && autoRecovery) scheduleRecovery() } }
-        override fun onAvailable(network: Network) { changed() }
+        override fun onAvailable(network: Network) {
+            changed()
+            main.post { if (activityInitialized) accountManager.retryAutoSync() }
+        }
         override fun onLost(network: Network) { changed() }
         override fun onCapabilitiesChanged(network: Network,capabilities: NetworkCapabilities) { changed() }
         override fun onBlockedStatusChanged(network: Network,blocked: Boolean) { changed() }
@@ -644,7 +647,7 @@ class MainActivity: Activity() {
                     }
                 }
                 val now=android.os.SystemClock.elapsedRealtime()
-                if(player?.isPlaying==true && now-lastSaved>5000) { saveProgress(); lastSaved=now }
+                if(player?.isPlaying==true && now-lastSaved>5000) { saveProgress(syncNow=false); lastSaved=now }
             }
             savePhoneSession()
             main.postDelayed(this,1000)
@@ -904,7 +907,8 @@ class MainActivity: Activity() {
             if(!isDestroyed) { libraryLoadError=problem; if(foreground) showLibraryError(problem) }
         }) {
             if(isDestroyed || isFinishing) return@loadAsync
-            // 本机记录就绪后补齐首页数据，并按偏好异步创建缓存池。
+            // 本机记录就绪后恢复未完成的账号同步，并按偏好异步创建缓存池。
+            accountManager.resumeAutoSync()
             applyEpisodeCacheSetting()
             if(!isDestroyed && foreground) {
                 // 手机竖屏使用手机首页，电视与横屏使用电视目录。
@@ -1558,9 +1562,13 @@ class MainActivity: Activity() {
                 historySync=addButton(heading,"同步到云端") {
                     accountManager.syncLocalToCloud { pushed,skipped,failed ->
                         val message=buildString {
-                            append(if(pushed>0) "已上传 $pushed 部到云端" else "云端已是最新，无需上传")
-                            if(skipped>0) append("；$skipped 部云端已是最新")
-                            if(failed>0) append("；$failed 部上传失败，可稍后重试")
+                            append(when {
+                                pushed>0 -> "已上传并确认 $pushed 部红果观看进度"
+                                failed>0 -> "未能确认云端保存成功"
+                                else -> "云端已是最新，无需上传"
+                            })
+                            if(skipped>0) append("；$skipped 部云端已有相同或更新进度")
+                            if(failed>0) append("；$failed 部未确认或失败，可稍后重试")
                         }
                         tvTools.info("同步完成",message,historySync)
                     }
@@ -2339,7 +2347,7 @@ class MainActivity: Activity() {
         stopTvHomePlayback()
         val playback=TvHomePlayback(this,{ repository },
             quality={ library.maxQuality },speed={ library.playbackSpeed },autoNext={ library.autoNext },
-            progress=library::progress,save={ if(library.isLoaded) library.save(it) },
+            progress=library::progress,save={ progress,syncNow -> if(library.isLoaded) library.save(progress,syncNow) },
             status={ state -> if(homeScreen===home) home.showPreview(state.seriesId,state.label,state.showCover,state.playing,state.failed) },
             onPreviewAspectRatio={ ratio -> if(homeScreen===home) home.setPreviewAspectRatio(ratio) },
             screenOn={ playing -> homePreviewScreenOn=playing && foreground; refreshScreenOn() },
@@ -2909,6 +2917,15 @@ class MainActivity: Activity() {
 
         heading(device,"设备与数据",categories[2].second)
         accountButton=setting(device,accountManager.accountLabel) { accountManager.showLoginDialog(this) }
+        lateinit var autoSyncButton: TextView
+        fun autoSyncLabel()="自动同步观看进度到红果  ·  ${if(accountManager.autoSyncEnabled) "开启" else "关闭"}"
+        autoSyncButton=setting(device,autoSyncLabel()) {
+            accountManager.autoSyncEnabled=!accountManager.autoSyncEnabled
+            autoSyncButton.text=autoSyncLabel()
+        }
+        device.addView(text("登录红果账号后生效，每 1 分钟同步；暂停、切集和退出播放时立即同步。",12f,muted).apply {
+            setPadding(dp(20),0,dp(18),dp(12))
+        })
         lateinit var hidden: TextView
         hidden=setting(device,"恢复隐藏推荐  ·  ${library.hidden().size} 部") {
             library.unhideAll(); hidden.text="恢复隐藏推荐  ·  0 部"; Toast.makeText(this,"热门推荐已恢复",Toast.LENGTH_SHORT).show()
@@ -4452,7 +4469,7 @@ class MainActivity: Activity() {
                     if(queuedNextId.isEmpty() || nextId!=queuedNextId) return
                     val fromIndex=queuedFromIndex; val fromDuration=queuedFromDuration
                     if(fromIndex in data.episodes.indices) {
-                        library.save(WatchProgress(data.series,data.episodes[fromIndex],fromIndex,fromDuration,fromDuration,true,System.currentTimeMillis()))
+                        library.save(WatchProgress(data.series,data.episodes[fromIndex],fromIndex,fromDuration,fromDuration,true,System.currentTimeMillis()),syncNow=true)
                     }
                     val nextVideo=queuedVideo
                     val oldVideo=video
@@ -4521,7 +4538,14 @@ class MainActivity: Activity() {
                         refreshTvPauseButton()
                     }
                 }
-                override fun onIsPlayingChanged(playing: Boolean) { if(active()) { if(playing) { warmAdjacentEpisode(); maybePrefetch() }; if(hud.visibility==View.VISIBLE) showHud(); syncMediaSession() } }
+                override fun onIsPlayingChanged(playing: Boolean) {
+                    if(active()) {
+                        if(playing) { warmAdjacentEpisode(); maybePrefetch() }
+                        else if(!p.playWhenReady) saveProgress()
+                        if(hud.visibility==View.VISIBLE) showHud()
+                        syncMediaSession()
+                    }
+                }
                 override fun onPlaybackParametersChanged(parameters: PlaybackParameters) { if(active()) syncMediaSession() }
                 override fun onPositionDiscontinuity(oldPosition: Player.PositionInfo,newPosition: Player.PositionInfo,reason: Int) {
                     if(!active()) return
@@ -6380,14 +6404,14 @@ class MainActivity: Activity() {
         loadBackdrop()
         Toast.makeText(this,if(style=="forced") "已恢复为强制欣赏" else "已恢复默认背景",Toast.LENGTH_SHORT).show()
     }
-    private fun saveProgress(completed: Boolean=false) {
+    private fun saveProgress(completed: Boolean=false,syncNow: Boolean=true) {
         val p=player ?: return; val data=detail ?: return; if(!playbackReady || episodeIndex !in data.episodes.indices) return
         val ended=completed || p.playbackState==Player.STATE_ENDED
         val position=p.currentPosition.coerceAtLeast(0)
         // 逐集记录：换集后再回来能接着播；看完的集不留记录，回来时从头开始。
         episodeKey(episodeIndex)?.let { key -> if(ended) episodePositions.remove(key) else episodePositions[key]=position }
         val progress=WatchProgress(data.series,data.episodes[episodeIndex],episodeIndex,position,p.duration.coerceAtLeast(0),ended,System.currentTimeMillis())
-        library.save(progress)
+        library.save(progress,syncNow)
     }
     private fun episodeKey(index: Int): String? {
         val data=detail ?: return null
@@ -8667,6 +8691,7 @@ class MainActivity: Activity() {
         cancelSearchSuggestions(); suggestIo.shutdownNow(); pageIo.shutdownNow(); io.shutdownNow(); playbackCache?.close(); playbackCache=null; episodeDiskCache?.close(); episodeDiskCache=null
         Thread({ repository.http.dispatcher.cancelAll(); repository.http.connectionPool.evictAll(); repository.http.dispatcher.executorService.shutdown() },"hongguotv-network-cleanup").start()
         super.onDestroy()
-        if(killOnDestroy) android.os.Process.killProcess(android.os.Process.myPid())
+        // 开启账号自动同步时保留进程，让串行队列完成最终上传后自行释放网络资源。
+        if(killOnDestroy && !(accountManager.autoSyncEnabled && accountManager.signedIn)) android.os.Process.killProcess(android.os.Process.myPid())
     }
 }

@@ -76,6 +76,8 @@ class Library(context: Context) {
     private val readyCallbacks = mutableListOf<() -> Unit>()
     private val errorCallbacks = mutableListOf<(Throwable) -> Unit>()
     val isLoaded get() = index != null
+    /** 只通知实际播放的检查点，导入备份和读取云端不会触发上传。 */
+    var onProgressSaved: ((WatchProgress, Boolean) -> Unit)? = null
 
     /** Call before showing the first page. Successful/error callbacks run on the main thread. */
     fun loadAsync(onFailure: (Throwable) -> Unit = { Log.e("HongguoTV", "Local library failed to load", it) }, onReady: () -> Unit) {
@@ -272,7 +274,11 @@ class Library(context: Context) {
     } ?: "尚未检查更新"
     fun toggle(series: Series) = state().toggle(series).also { persist("favorites", "favoriteUpdates", "favoriteGroups", "reservations") }
     fun toggleLater(series: Series) = state().toggleLater(series).also { persist("later") }
-    fun save(progress: WatchProgress) { if (state().save(progress)) persist("progress") }
+    fun save(progress: WatchProgress, syncNow: Boolean = false) {
+        val changed = state().save(progress)
+        if (changed) persist("progress")
+        if (changed || syncNow) onProgressSaved?.invoke(state().progress(progress.series.id) ?: progress, syncNow)
+    }
     fun setWatched(id: String, value: Boolean) { if (state().setWatched(id, value)) persist("watched") }
     fun hide(id: String) { state().hide(id); persist("hidden") }
     fun unhideAll() { state().unhideAll(); persist("hidden") }
@@ -599,6 +605,7 @@ class Library(context: Context) {
     fun close() {
         if (closed) return
         closed = true
+        onProgressSaved = null
         readyCallbacks.clear(); errorCallbacks.clear()
         loader.shutdown()
         synchronized(retiredWrites) {

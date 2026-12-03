@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 package com.huluwa.nativeapp
 
-// 账号状态与云端记录：登录凭证安全存储、云端历史只读拉取、本机记录手动同步到云端。
+// 账号状态与云端记录：安全保存登录凭证，读取平台历史，手动或自动上传本机观看进度。
 
 import android.content.Context
 import android.os.Build
@@ -142,9 +142,9 @@ private class AccountStore(private val context: Context) {
 }
 
 /**
- * 账号管理器：登录、云端历史拉取、本机记录手动同步。
- * 本机与云端观看记录相互独立：云端记录只读展示、不合并不回写本机；
- * 本机记录由用户在最近观看页手动「同步到云端」。
+ * 账号管理器：登录、云端历史拉取及本机观看进度同步。
+ * 本机与云端记录分别保留；开启自动同步后，后台上传实际播放产生的进度。
+ * 同步结果以平台回读为准，云端数据不回写本机。
  */
 class AccountManager(
     private val context: Context,
@@ -152,6 +152,9 @@ class AccountManager(
     /** 与内容/播放共用同一台匿名设备：平台按 device_id + iid 放行，各模块不能各注册一台。 */
     signer: com.hongguotv.core.RemoteSigner,
 ) {
+    private companion object {
+        const val AUTO_SYNC_INTERVAL_MS = 60_000L
+    }
     private val main = Handler(Looper.getMainLooper())
     private val worker = Executors.newSingleThreadExecutor { task -> Thread(task, "hongguotv-account") }
     private val http =
@@ -164,6 +167,18 @@ class AccountManager(
             .build()
     private val client = CloudAccountClient(http, signer)
     private val store = AccountStore(context)
+    private val syncPrefs by lazy {
+        context.applicationContext.getSharedPreferences("cloud_progress_sync_v1", Context.MODE_PRIVATE)
+    }
+    @Volatile private var autoSyncGeneration = 0
+    private val autoSyncPending = linkedMapOf<String, WatchProgress>()
+    private val autoSyncQueued = linkedMapOf<String, WatchProgress>()
+    private var autoSyncTasks = 0
+    private var autoSyncScheduled = false
+    private val autoSyncTask = Runnable {
+        autoSyncScheduled = false
+        flushAutoSync()
+    }
     @Volatile private var generation = 0
     @Volatile private var closed = false
     private var credentials: AccountCredentials? = null
@@ -204,8 +219,163 @@ class AccountManager(
     }
     val isBusy get() = busy
 
+    /** 只同步到已登录的红果账号；默认关闭，偏好随应用重启保留。 */
+    var autoSyncEnabled: Boolean
+        get() = StartupSettings.int("accountAutoSync") == 1
+        set(value) {
+            if (autoSyncEnabled == value) return
+            StartupSettings.set("accountAutoSync", if (value) 1 else 0)
+            resetAutoSync()
+            if (value) {
+                val latest = if (library.isLoaded) library.history().firstOrNull() else null
+                StartupSettings.set("accountAutoSyncSince", (latest?.updatedAt ?: System.currentTimeMillis()).toString())
+                StartupSettings.set("accountAutoSyncOwner", profile?.id.orEmpty())
+                resumeAutoSync()
+            }
+            status = when {
+                !value -> "自动同步已关闭"
+                signedIn -> "自动同步已开启，观看进度将同步到红果账号"
+                else -> "自动同步已开启，登录红果账号后生效"
+            }
+            toast(status)
+        }
+
     init {
+        library.onProgressSaved = ::autoSyncProgress
         restore()
+    }
+
+    private fun resetAutoSync() {
+        autoSyncGeneration++
+        main.removeCallbacks(autoSyncTask)
+        autoSyncScheduled = false
+        autoSyncPending.clear()
+        autoSyncQueued.clear()
+        autoSyncTasks = 0
+    }
+
+    /** 登录与本机数据均就绪后，恢复本账号自开启开关以来尚未确认的进度。 */
+    fun resumeAutoSync() {
+        val user = profile ?: return
+        if (closed || !autoSyncEnabled || !signedIn || !library.isLoaded) return
+        val owner = StartupSettings.string("accountAutoSyncOwner")
+        if (owner != user.id) {
+            resetAutoSync()
+            StartupSettings.set("accountAutoSyncOwner", user.id)
+            // 切换账号只接收后续播放产生的进度，不把上一个账号的待同步记录传给新账号。
+            if (owner.isNotBlank()) StartupSettings.set("accountAutoSyncSince", System.currentTimeMillis().toString())
+        }
+        val since = StartupSettings.string("accountAutoSyncSince").toLongOrNull() ?: System.currentTimeMillis()
+        val rows = library.history().filter { it.updatedAt >= since && it.position > 0 }
+        val token = generation
+        val syncToken = autoSyncGeneration
+        worker.execute {
+            val pending = rows.filter { it.updatedAt > syncPrefs.getLong("${user.id}:${it.series.id}", 0L) }
+            main.post {
+                if (closed || token != generation || syncToken != autoSyncGeneration || !autoSyncEnabled) return@post
+                pending.forEach { old ->
+                    library.progress(old.series.id)?.takeIf { it.updatedAt >= old.updatedAt }?.let {
+                        autoSyncProgress(it, immediate = false)
+                    }
+                }
+                flushAutoSync(immediate = true)
+            }
+        }
+    }
+
+    /** 普通检查点合并到每 1 分钟一次；暂停、切集和离开播放时立即提交最新快照。 */
+    private fun autoSyncProgress(progress: WatchProgress, immediate: Boolean) {
+        if (closed || !autoSyncEnabled || !signedIn || progress.position <= 0) return
+        if (!progress.series.id.matches(Regex("[0-9]{1,30}")) || !progress.episodeId.matches(Regex("[0-9]{1,30}"))) return
+        if (autoSyncQueued[progress.series.id] != progress) autoSyncPending[progress.series.id] = progress
+        if (immediate || progress.completed) flushAutoSync(immediate = true)
+        else scheduleAutoSync(AUTO_SYNC_INTERVAL_MS)
+    }
+
+    /** 网络恢复时立即重试当前账号仍在等待的进度。 */
+    fun retryAutoSync() {
+        flushAutoSync(immediate = true)
+    }
+
+    private fun scheduleAutoSync(delay: Long) {
+        if (closed || autoSyncScheduled || autoSyncTasks > 0 || autoSyncPending.isEmpty()) return
+        autoSyncScheduled = true
+        main.postDelayed(autoSyncTask, delay)
+    }
+
+    private fun cloudProgress(progress: WatchProgress): CloudProgress {
+        val count = Regex("\\d+").findAll(progress.series.badge).lastOrNull()?.value?.toIntOrNull() ?: 0
+        return CloudProgress(progress.series, progress.episodeId, progress.episodeIndex,
+            progress.position, progress.duration, progress.updatedAt, count)
+    }
+
+    private fun rememberSynced(userId: String, result: CloudProgressSyncResult) {
+        val edit = syncPrefs.edit()
+        (result.uploaded + result.skipped).forEach { row ->
+            val key = "$userId:${row.series.id}"
+            edit.putLong(key, maxOf(syncPrefs.getLong(key, 0L), row.updatedAt))
+        }
+        // 进度回读确认后再保存检查点，网络失败的记录在下次启动时仍会恢复。
+        check(edit.commit()) { "保存云端同步检查点失败" }
+    }
+
+    /** 这里的进度只能来自平台回读，剧名与封面复用本机已有元数据。 */
+    private fun acceptCloudProgress(rows: List<CloudProgress>) {
+        val known = cloudHistory.associate { it.series.id to it.series }.toMutableMap()
+        if (library.isLoaded) library.history().forEach { known[it.series.id] = it.series }
+        cloudHistory = rows.map { row ->
+            row.copy(series = known[row.series.id] ?: row.series.copy(title = "剧集 ${row.series.id}"))
+        }.distinctBy { it.series.id }.sortedByDescending { it.updatedAt }
+        historyLoaded = true
+    }
+
+    private fun flushAutoSync(immediate: Boolean = false) {
+        val account = credentials ?: return
+        val user = profile ?: return
+        if (closed || !autoSyncEnabled || autoSyncPending.isEmpty() || (!immediate && autoSyncTasks > 0)) return
+        main.removeCallbacks(autoSyncTask)
+        autoSyncScheduled = false
+        val rows = autoSyncPending.values.toList()
+        autoSyncPending.clear()
+        rows.forEach { autoSyncQueued[it.series.id] = it }
+        val token = generation
+        val syncToken = autoSyncGeneration
+        autoSyncTasks++
+        // 与账号操作共用串行工作线程；只捕获不可变进度，后台不访问主线程持有的片库。
+        worker.execute {
+            if (token != generation || syncToken != autoSyncGeneration) return@execute
+            val result = runCatching {
+                client.syncProgress(account, rows.map(::cloudProgress)) {
+                    token == generation && syncToken == autoSyncGeneration
+                }.also { rememberSynced(user.id, it) }
+            }
+            main.post {
+                if (closed || token != generation || syncToken != autoSyncGeneration) return@post
+                autoSyncTasks--
+                val retry = result.fold(
+                    onSuccess = { confirmed ->
+                        acceptCloudProgress(confirmed.history)
+                        status = if (confirmed.failed.isEmpty()) "观看进度已自动同步到红果账号"
+                            else "部分观看进度尚未在云端确认，将自动重试"
+                        val ids = confirmed.failed.map { it.series.id }.toSet()
+                        rows.filter { it.series.id in ids }
+                    },
+                    onFailure = { error ->
+                        status = "自动同步暂未完成，将自动重试：${safeError(error)}"
+                        Log.w("HongguoTV", "Automatic progress sync failed", error)
+                        rows
+                    },
+                )
+                retry.forEach { row ->
+                    // 在途期间已经提交的新位置优先，失败的旧快照不能盖回新进度。
+                    if ((autoSyncQueued[row.series.id]?.updatedAt ?: 0L) <= row.updatedAt &&
+                        (autoSyncPending[row.series.id]?.updatedAt ?: 0L) <= row.updatedAt) {
+                        autoSyncPending[row.series.id] = row
+                    }
+                }
+                scheduleAutoSync(AUTO_SYNC_INTERVAL_MS)
+            }
+        }
     }
 
     private fun restore() {
@@ -242,6 +412,7 @@ class AccountManager(
                         status = "已登录，正在读取云端历史…"
                         changed()
                         refreshHistory()
+                        resumeAutoSync()
                     }
                     .onFailure { error ->
                         Log.w("HongguoTV", "Account validation failed", error)
@@ -288,78 +459,36 @@ class AccountManager(
     /** 云端观看记录（只读）：按更新时间倒序，只保留有播放进度的。 */
     fun cloudRows(): List<CloudProgress> = cloudHistory.filter { it.position > 0 }
 
-    /**
-     * 手动同步本机记录到云端：逐部上传本机进度。
-     * 云端已有同剧且云端更新时间不旧于本机的跳过（云端为准，不覆盖）；
-     * 全程不写本机记录，完成后刷新云端缓存并在主线程回调 onDone(上传, 跳过, 失败)。
-     */
+    /** 手动同步使用最新的平台记录判定冲突，只有回读确认的进度才计入成功。 */
     fun syncLocalToCloud(onDone: (pushed: Int, skipped: Int, failed: Int) -> Unit) {
-        val account = credentials ?: run { toast("未登录"); Log.i("HongguoTV","syncLocalToCloud: no account"); return }
-        if (closed || busy) {
-            toast("账号操作进行中，请稍候")
-            Log.i("HongguoTV","syncLocalToCloud: busy/closed")
-            return
-        }
-        if (!signedIn) {
-            toast("请先登录红果账号")
-            Log.i("HongguoTV","syncLocalToCloud: not signedIn")
-            return
-        }
-        if (!library.isLoaded) {
-            toast("观看记录还在加载，请稍候再试")
-            Log.i("HongguoTV","syncLocalToCloud: library not loaded")
-            return
-        }
+        val account = credentials ?: run { toast("未登录"); return }
+        val user = profile ?: run { toast("请先登录红果账号"); return }
+        if (closed || busy) { toast("账号操作进行中，请稍候"); return }
+        if (!library.isLoaded) { toast("观看记录还在加载，请稍候再试"); return }
+        // 片库只在主线程读取，避免播放保存进度时与后台快照竞争。
+        val rows = library.history().filter { it.position > 0 }.map(::cloudProgress)
+        if (rows.isEmpty()) { onDone(0, 0, 0); return }
         busy = true
-        status = "正在把本机记录同步到云端…"
-        Log.i("HongguoTV", "syncLocalToCloud started")
-        // 手动同步期间不触发 onAccountChanged，避免 showCatalog 重建页面打断按钮
+        status = "正在把本机记录同步到红果账号…"
         val token = generation
         worker.execute {
-            val localRows = library.state().history().filter { it.position > 0 }
-            val cloudBySeries = cloudHistory.associateBy { it.series.id }
-            Log.i("HongguoTV", "syncLocalToCloud: local=${localRows.size} cloudKnown=${cloudBySeries.size}")
-            var pushed = 0
-            var skipped = 0
-            var failed = 0
-            val uploaded = mutableListOf<CloudProgress>()
-            for (local in localRows) {
-                if (closed || token != generation) return@execute
-                val cloud = cloudBySeries[local.series.id]
-                if (cloud != null && cloud.updatedAt >= local.updatedAt) {
-                    skipped++
-                    continue
-                }
-                val episodes = local.series.badge.toIntOrNull() ?: 0
-                val row = CloudProgress(
-                    local.series,
-                    local.episodeId,
-                    local.episodeIndex,
-                    local.position,
-                    local.duration,
-                    local.updatedAt,
-                    episodes,
-                )
-                val ok = runCatching { client.upload(account, row, episodes) }.isSuccess
-                if (ok) {
-                    pushed++
-                    uploaded += row
-                } else failed++
+            if (closed || token != generation) return@execute
+            val result = runCatching {
+                client.syncProgress(account, rows) { !closed && token == generation }
+                    .also { rememberSynced(user.id, it) }
             }
             main.post {
                 if (closed || token != generation) return@post
                 busy = false
-                if (uploaded.isNotEmpty()) {
-                    // 云端缓存就地更新：同剧替换、新剧补上，避免同步后立刻再拉一遍
-                    val merged = cloudHistory.associateBy { it.series.id }.toMutableMap()
-                    uploaded.forEach { merged[it.series.id] = it }
-                    cloudHistory = merged.values.sortedByDescending { it.updatedAt }
+                result.onSuccess { confirmed ->
+                    acceptCloudProgress(confirmed.history)
+                    status = "同步完成：已确认 ${confirmed.uploaded.size} 部，跳过 ${confirmed.skipped.size} 部，未确认 ${confirmed.failed.size} 部"
+                    onDone(confirmed.uploaded.size, confirmed.skipped.size, confirmed.failed.size)
+                }.onFailure { error ->
+                    status = "同步未完成：${safeError(error)}"
+                    Log.w("HongguoTV", "Manual progress sync failed", error)
+                    onDone(0, 0, rows.size)
                 }
-                status = if (failed > 0) "同步完成：上传 $pushed 部，失败 $failed 部"
-                else "同步完成：上传 $pushed 部，跳过 $skipped 部"
-                // 手动同步完成只回传计数给调用方弹 Toast/Dialog，不触发 onAccountChanged 重建页面
-                Log.i("HongguoTV", "syncLocalToCloud invoking onDone($pushed,$skipped,$failed)")
-                onDone(pushed, skipped, failed)
             }
         }
     }
@@ -388,7 +517,7 @@ class AccountManager(
                     1 -> syncLocalToCloud { pushed, skipped, failed ->
                         toast(
                             when {
-                                failed > 0 -> "同步完成：上传 $pushed 部，失败 $failed 部"
+                                failed > 0 -> "同步完成：已确认 $pushed 部，$failed 部未确认或失败"
                                 pushed > 0 -> "已上传 $pushed 部到云端${if (skipped > 0) "，$skipped 部云端已是最新" else ""}"
                                 else -> "云端已是最新，无需上传"
                             }
@@ -417,7 +546,7 @@ class AccountManager(
             onSync = { syncLocalToCloud { pushed, skipped, failed ->
                 toast(
                     when {
-                        failed > 0 -> "同步完成：上传 $pushed 部，失败 $failed 部"
+                        failed > 0 -> "同步完成：已确认 $pushed 部，$failed 部未确认或失败"
                         pushed > 0 -> "已上传 $pushed 部到云端${if (skipped > 0) "，$skipped 部云端已是最新" else ""}"
                         else -> "云端已是最新，无需上传"
                     }
@@ -580,6 +709,7 @@ class AccountManager(
     }
 
     private fun acceptAccount(next: AccountCredentials, account: CloudProfile) {
+        resetAutoSync()
         credentials = next
         profile = account
         cloudHistory = emptyList()
@@ -589,9 +719,11 @@ class AccountManager(
         changed()
         toast("已登录 ${account.nickname}")
         refreshHistory()
+        resumeAutoSync()
     }
 
     private fun logout() {
+        resetAutoSync()
         generation++
         busy = false
         credentials = null
@@ -661,11 +793,16 @@ class AccountManager(
     }
 
     fun destroy() {
+        if (closed) return
+        // 退出时排入最后一个检查点，清理网络资源必须排在这些上传之后。
+        flushAutoSync(immediate = true)
         onAccountChanged = null
+        library.onProgressSaved = null
+        main.removeCallbacks(autoSyncTask)
+        autoSyncScheduled = false
         closed = true
-        generation++
-        http.dispatcher.cancelAll()
         worker.execute {
+            http.dispatcher.cancelAll()
             http.connectionPool.evictAll()
             http.dispatcher.executorService.shutdown()
         }

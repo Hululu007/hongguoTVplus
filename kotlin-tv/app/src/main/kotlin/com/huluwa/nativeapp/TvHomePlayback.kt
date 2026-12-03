@@ -38,7 +38,7 @@ internal class TvHomePlayback(
     private val speed: () -> Float,
     private val autoNext: () -> Boolean,
     private val progress: (String) -> WatchProgress?,
-    private val save: (WatchProgress) -> Unit,
+    private val save: (WatchProgress, Boolean) -> Unit,
     private val status: (State) -> Unit,
     private val onPreviewAspectRatio: (Float?) -> Unit,
     private val screenOn: (Boolean) -> Unit,
@@ -120,7 +120,7 @@ internal class TvHomePlayback(
     private val checkpointTick = object : Runnable {
         override fun run() {
             if (closed || !active) return
-            if (player?.isPlaying == true) checkpoint()
+            if (player?.isPlaying == true) checkpoint(syncNow = false)
             main.postDelayed(this, 5_000)
         }
     }
@@ -709,7 +709,7 @@ internal class TvHomePlayback(
         if (next != currentState) { currentState = next; status(next) }
     }
 
-    fun checkpoint(completed: Boolean = ended) {
+    fun checkpoint(completed: Boolean = ended, syncNow: Boolean = true) {
         val data = detail ?: return
         val p = player ?: return
         if (!firstFrame || episodeId.isBlank() || p.currentMediaItem?.mediaId != episodeId || failed) return
@@ -717,7 +717,7 @@ internal class TvHomePlayback(
         val position = if (completed && duration > 0) duration else p.currentPosition.coerceAtLeast(0)
         if (position < 1_000 && !completed) return
         pendingEpisode = episodeIndex to position
-        save(WatchProgress(data.series, episodeId, episodeIndex, position, duration, completed, System.currentTimeMillis()))
+        save(WatchProgress(data.series, episodeId, episodeIndex, position, duration, completed, System.currentTimeMillis()), syncNow)
     }
 
     private fun showFailure() {

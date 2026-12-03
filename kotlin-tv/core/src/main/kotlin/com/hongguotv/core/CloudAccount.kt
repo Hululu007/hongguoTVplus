@@ -78,6 +78,14 @@ internal fun cloudResponse(response: okhttp3.Response): String {
     return text
 }
 
+/** 只把从平台重新读到的进度计入同步成功。 */
+data class CloudProgressSyncResult(
+    val uploaded: List<CloudProgress>,
+    val skipped: List<CloudProgress>,
+    val failed: List<CloudProgress>,
+    val history: List<CloudProgress>,
+)
+
 data class CloudFavorite(val series: Series, val collectedAt: Long)
 
 data class CloudReservation(
@@ -150,7 +158,7 @@ class CloudAccountClient(private val http: OkHttpClient, private val signer: Rem
         return CloudProfile(id, data.str("user_name").ifBlank { "红果用户" })
     }
 
-    fun history(credentials: AccountCredentials): List<CloudProgress> {
+    fun readProgress(credentials: AccountCredentials): List<CloudProgress> {
         val data =
             json(
                 credentials,
@@ -161,7 +169,11 @@ class CloudAccountClient(private val http: OkHttpClient, private val signer: Rem
             data.optJSONArray("video_data")
                 ?: data.optJSONObject("data")?.optJSONArray("video_data")
                 ?: throw IOException("云端历史数据格式已变化")
-        val progress = parseProgress(rows)
+        return parseProgress(rows)
+    }
+
+    fun history(credentials: AccountCredentials): List<CloudProgress> {
+        val progress = readProgress(credentials)
         if (progress.isEmpty()) return emptyList()
         val details =
             json(
@@ -273,6 +285,58 @@ class CloudAccountClient(private val http: OkHttpClient, private val signer: Rem
                 ?.takeIf { it.isNotBlank() }
                 ?.let { row.copy(series = row.series.copy(badge = it)) } ?: row
         }
+    }
+
+    /** 上传前保护手机端较新的记录，上传后重新查询平台，避免把请求受理当作保存成功。 */
+    fun syncProgress(
+        credentials: AccountCredentials,
+        rows: List<CloudProgress>,
+        canContinue: () -> Boolean,
+    ): CloudProgressSyncResult {
+        fun checkActive() {
+            if (!canContinue()) throw java.util.concurrent.CancellationException("观看进度同步已取消")
+        }
+        fun samePosition(expected: CloudProgress, actual: CloudProgress) =
+            expected.episodeId == actual.episodeId && expected.episodeIndex == actual.episodeIndex &&
+                kotlin.math.abs(expected.position - actual.position) <= 1_000L
+        fun newer(expected: CloudProgress, actual: CloudProgress) =
+            actual.updatedAt / 1_000 > expected.updatedAt / 1_000
+
+        checkActive()
+        var history = readProgress(credentials)
+        val known = history.associateBy { it.series.id }
+        val skipped = mutableListOf<CloudProgress>()
+        val attempted = mutableListOf<CloudProgress>()
+        for (row in rows) {
+            checkActive()
+            val cloud = known[row.series.id]
+            if (cloud != null && (samePosition(row, cloud) || newer(row, cloud))) {
+                skipped += row
+                continue
+            }
+            // 请求超时也可能已写入，最终统一按平台回读结果判断。
+            runCatching { upload(credentials, row, row.episodeCount) }
+            attempted += row
+        }
+        val uploaded = mutableListOf<CloudProgress>()
+        var unconfirmed: List<CloudProgress> = attempted
+        repeat(2) { attempt ->
+            if (unconfirmed.isEmpty()) return@repeat
+            checkActive()
+            if (attempt > 0) Thread.sleep(750)
+            checkActive()
+            history = readProgress(credentials)
+            val returned = history.associateBy { it.series.id }
+            unconfirmed = unconfirmed.filter { expected ->
+                val actual = returned[expected.series.id]
+                when {
+                    actual != null && samePosition(expected, actual) -> { uploaded += expected; false }
+                    actual != null && newer(expected, actual) -> { skipped += expected; false }
+                    else -> true
+                }
+            }
+        }
+        return CloudProgressSyncResult(uploaded, skipped, unconfirmed, history)
     }
 
     fun upload(credentials: AccountCredentials, progress: CloudProgress, episodeCount: Int) {
