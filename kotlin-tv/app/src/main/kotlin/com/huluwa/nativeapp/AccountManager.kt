@@ -219,9 +219,9 @@ class AccountManager(
     }
     val isBusy get() = busy
 
-    /** 只同步到已登录的红果账号；默认关闭，偏好随应用重启保留。 */
+    /** 只同步到已登录的红果账号；默认开启，手动关闭的偏好随应用重启保留。 */
     var autoSyncEnabled: Boolean
-        get() = StartupSettings.int("accountAutoSync") == 1
+        get() = StartupSettings.int("accountAutoSync", 1) == 1
         set(value) {
             if (autoSyncEnabled == value) return
             StartupSettings.set("accountAutoSync", if (value) 1 else 0)
@@ -265,7 +265,11 @@ class AccountManager(
             // 切换账号只接收后续播放产生的进度，不把上一个账号的待同步记录传给新账号。
             if (owner.isNotBlank()) StartupSettings.set("accountAutoSyncSince", System.currentTimeMillis().toString())
         }
-        val since = StartupSettings.string("accountAutoSyncSince").toLongOrNull() ?: System.currentTimeMillis()
+        val since = StartupSettings.string("accountAutoSyncSince").toLongOrNull()
+            ?: (library.history().firstOrNull()?.updatedAt ?: System.currentTimeMillis()).also {
+                // 默认开启同样持久化起点，重启后才能继续处理尚未确认的进度。
+                StartupSettings.set("accountAutoSyncSince", it.toString())
+            }
         val rows = library.history().filter { it.updatedAt >= since && it.position > 0 }
         val token = generation
         val syncToken = autoSyncGeneration
