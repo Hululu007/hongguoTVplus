@@ -343,7 +343,6 @@ class PortraitPages(
                 minHeight = dp(44)
                 setPadding(dp(2), dp(10), dp(2), dp(11))
                 isFocusable = true
-                background = PortraitStyle.selectable(activity, Color.TRANSPARENT, radius = 6)
                 setOnClickListener { activity.selectMineHistoryTab(cloud) }
             }
             val marker = View(activity).apply {
