@@ -315,7 +315,6 @@ class MainActivity: Activity() {
     val phoneFavoriteMonitor get() = favoriteMonitor
     private val phoneFavoriteTarget get() = if(phoneTab=="mine" && mineContentTab=="reservations")
         FavoriteMonitor.Target.RESERVATIONS else FavoriteMonitor.Target.FAVORITES
-    val phoneFavoriteUpdateStatus get() = favoriteMonitor.statusFor(phoneFavoriteTarget)
 
     /** 手机收藏和预约分别检查，生命周期恢复和手动刷新使用相同范围。 */
     fun checkFavoriteUpdates(force: Boolean = false) {
@@ -7053,7 +7052,7 @@ class MainActivity: Activity() {
                 "search" -> portraitPages.search(feedScroll,::runPhoneSearch)
                 else -> null
             }
-            // 收藏和预约逐项检查可能持续较久，刷新圈最多显示三秒，后续进度在页内展示。
+            // 收藏和预约逐项检查可能持续较久，刷新圈最多显示三秒，后续在后台静默继续。
             refreshLayout=PortraitUi.RefreshLayout(this,feedScroll,::refreshPortraitFeed,
                 maxDurationMillis=when(phoneTab) {
                     "home", "mine", "fav" -> 3_000L
