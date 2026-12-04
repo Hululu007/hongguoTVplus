@@ -983,6 +983,7 @@ class MainActivity: Activity() {
     private fun cancelWork() {
         cancelSearchSuggestions(); main.removeCallbacks(pendingSuggest)
         cancelSearchArtwork()
+        phonePosterRecommendationRetry?.let { main.removeCallbacks(it) }; phonePosterRecommendationRetry=null
         phoneHomeLoading=false; phoneHomeRefreshing=false; homeScreen?.refresh?.text="换一批"
         phoneImmersiveHome?.cancelRefresh()
         phoneRankLoading=false
@@ -5900,7 +5901,8 @@ class MainActivity: Activity() {
         val phoneRecommendationCheck=phoneLayout()
         add(if(phoneRecommendationCheck) "推荐" else "首页") {
             if(phoneRecommendationCheck) {
-                val result=repository.recommendations()
+                val result=if(PortraitHomeMode.current()==PortraitHomeMode.POSTERS) repository.posterRecommendations()
+                    else repository.recommendations()
                 RuntimeLog.add("recommendation check ${result.diagnostic}")
                 "返回 ${result.items.size} 条"
             } else {
@@ -7207,6 +7209,8 @@ class MainActivity: Activity() {
     private var phoneRecommendationStarted=false
     private var phoneRecommendationError=""
     private var phoneRecommendationFailedMore=false
+    private var phonePosterRecommendationRetry: Runnable?=null
+    private var phonePosterRecommendationRetries=0
     private var phoneRecommendationDiagnostic="尚未请求"
     val recommendationItemsPhone get() = phoneRecommendationItems
     val recommendationHasMorePhone get() = phoneRecommendationCursor!=null
@@ -7306,6 +7310,8 @@ class MainActivity: Activity() {
         refresh: Boolean,
         previous: List<Series>,
         more: Boolean,
+        keepPosterCursor: Boolean,
+        previousCursor: RecommendationCursor?,
         ticket: Int,
         account: AccountCredentials?,
     ) {
@@ -7317,7 +7323,7 @@ class MainActivity: Activity() {
         // 每个阶段都是本批累计结果，相对加载前的快照合并，追加分页不会重排已显示的海报。
         val combined=when {
             more -> previous+result.items
-            refresh -> result.items
+            refresh && phoneRecommendationKey.mode==PortraitHomeMode.IMMERSIVE -> result.items
             else -> result.items+previous
         }
         var unique=combined.distinctBy(Series::id)
@@ -7334,8 +7340,10 @@ class MainActivity: Activity() {
             phoneRecommendationCursor=when {
                 phoneRecommendationItems.size>=PortraitUi.PHONE_LIST_LIMIT -> null
                 finished && more && phoneRecommendationItems.size==previous.size -> null
+                keepPosterCursor -> previousCursor
                 else -> result.cursor
             }
+            phonePosterRecommendationRetries=0
         }
         phoneRecommendationContext=result.context
         phoneRecommendationStarted=true
@@ -7357,6 +7365,8 @@ class MainActivity: Activity() {
         private val key: PhoneRecommendationKey,
         private val account: AccountCredentials?,
         private val previous: List<Series>,
+        private val previousCursor: RecommendationCursor?,
+        private val keepPosterCursor: Boolean,
         private val cursor: RecommendationCursor?,
         private val requestContext: RecommendationRequestContext?,
         private val more: Boolean,
@@ -7371,8 +7381,7 @@ class MainActivity: Activity() {
                 return repository.recommendations(cursor,refresh=refresh,channel=key.channel,
                     bottomTabRefresh=refresh,requestContext=requestContext)
             }
-            return repository.recommendationBatch(cursor,refresh=refresh,
-                channel=key.channel,onPage=::partial)
+            return repository.recommendationBatch(cursor,onPage=::partial)
         }
 
         private fun accepts(): Boolean {
@@ -7388,14 +7397,16 @@ class MainActivity: Activity() {
         fun applyPartial(result: RecommendationPage) {
             if(accepts()) {
                 applyPhoneRecommendationPage(result,finished=false,refresh=refresh,
-                    previous=previous,more=more,ticket=ticket,account=account)
+                    previous=previous,more=more,keepPosterCursor=keepPosterCursor,
+                    previousCursor=previousCursor,ticket=ticket,account=account)
             }
         }
 
         fun complete(result: RecommendationPage) {
             if(accepts()) {
                 applyPhoneRecommendationPage(result,finished=true,refresh=refresh,
-                    previous=previous,more=more,ticket=ticket,account=account)
+                    previous=previous,more=more,keepPosterCursor=keepPosterCursor,
+                    previousCursor=previousCursor,ticket=ticket,account=account)
             }
         }
 
@@ -7404,7 +7415,8 @@ class MainActivity: Activity() {
             phoneHomeLoading=false
             phoneHomeRefreshing=false
             phoneImmersiveHome?.cancelRefresh()
-            phoneRecommendationDiagnostic=problem.javaClass.simpleName
+            phoneRecommendationDiagnostic=if(problem is EmptyPosterRecommendationException) problem.diagnostic
+                else problem.javaClass.simpleName
             RuntimeLog.add("recommendations ${key.channel} failed $phoneRecommendationDiagnostic")
             val reason=problem.message?.lineSequence()?.firstOrNull(String::isNotBlank)?.trim()?.take(160)
             val name=if(key.mode==PortraitHomeMode.IMMERSIVE) key.channel.label else "推荐"
@@ -7413,6 +7425,18 @@ class MainActivity: Activity() {
             renderPhone()
             if(immersiveHomePhone()) PhoneUi.toast(this@MainActivity,"${name}加载失败，已保留当前内容，可点击首页重试")
             android.util.Log.w("HongguoTV","Phone recommendations failed",problem)
+            // 海报首屏为空时沿用改版前的 2/4/8/16 秒退避；切页、切模式或换账号会取消。
+            if(key.mode==PortraitHomeMode.POSTERS && phoneRecommendationItems.isEmpty() &&
+                problem is EmptyPosterRecommendationException && phonePosterRecommendationRetries<4) {
+                val delay=2_000L shl phonePosterRecommendationRetries
+                phonePosterRecommendationRetries++
+                val retry=Runnable {
+                    phonePosterRecommendationRetry=null
+                    if(accepts()) loadPhoneRecommendations(more=more)
+                }
+                phonePosterRecommendationRetry=retry
+                main.postDelayed(retry,delay)
+            }
         }
     }
 
@@ -7440,8 +7464,11 @@ class MainActivity: Activity() {
                 materials=(history.takeLast(10)+candidates).distinct(),
                 firstScreenImpressionGids=phoneRecommendationContext?.firstScreenImpressionGids.orEmpty())
         } else null
-        val request=PhoneRecommendationRequest(phoneRecommendationKey,repository.feedAccount,phoneRecommendationItems,cursor,
-            requestContext,more,refresh,generation)
+        // 海报刷新只把新推荐前插，沿用原来的续页位置，避免回到首批反复取数。
+        val keepPosterCursor=phoneRecommendationKey.mode==PortraitHomeMode.POSTERS && !more &&
+            phoneRecommendationStarted && phoneRecommendationError.isBlank()
+        val request=PhoneRecommendationRequest(phoneRecommendationKey,repository.feedAccount,phoneRecommendationItems,
+            phoneRecommendationCursor,keepPosterCursor,cursor,requestContext,more,refresh,generation)
         phoneRecommendationError=""; phoneRecommendationFailedMore=more
         work(request,request::complete,request::fail)
         // work 先取消旧请求，随后才启动当前加载状态和顶部分类加载圈。
@@ -7452,6 +7479,7 @@ class MainActivity: Activity() {
     }
 
     fun retryRecommendationsPhone() {
+        if(phoneRecommendationKey.mode==PortraitHomeMode.POSTERS) phonePosterRecommendationRetries=0
         val more=phoneRecommendationFailedMore && phoneRecommendationCursor!=null
         loadPhoneRecommendations(more=more,refresh=!more)
     }
@@ -7468,6 +7496,8 @@ class MainActivity: Activity() {
         phoneRecommendationError=""
         phoneRecommendationFailedMore=false
         phoneRecommendationDiagnostic="账号变化，等待恢复缓存"
+        phonePosterRecommendationRetry?.let { main.removeCallbacks(it) }; phonePosterRecommendationRetry=null
+        phonePosterRecommendationRetries=0
         phoneHomeRefreshing=false
         phoneImmersiveHome?.resetFeed()
         if(library.isLoaded && phoneLayout() && screen=="catalog" && phoneTab=="home" && !phoneDetailCollection) {
