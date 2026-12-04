@@ -22,12 +22,13 @@ import java.util.concurrent.TimeUnit
 internal fun JSONArray.objects() = (0 until length()).mapNotNull { optJSONObject(it) }
 internal fun JSONObject.str(key: String) = if (isNull(key)) "" else optString(key, "").trim()
 internal fun cleanUrl(s: String) = s.replace("\\/","/").replace("\\u002F","/",ignoreCase=true).replace("\\u0026","&").replace("&amp;","&")
-data class Series(val id: String, val title: String, val cover: String = "", val description: String = "", val badge: String = "", val tags: String = "", val release: ReleaseSchedule? = null, val contentType: Int = 0, val seasonIndex: Int = 0) {
+data class Series(val id: String, val title: String, val cover: String = "", val description: String = "", val badge: String = "", val tags: String = "", val release: ReleaseSchedule? = null, val contentType: Int = 0, val seasonIndex: Int = 0, val recommendation: RecommendationMaterial? = null) {
     val upcoming get() = release != null || contentType == 1002 || contentType == 1007
     /** 旧版合集详情只保存固定标签，兼容其收藏与离线记录。 */
     val isAlbum get() = contentType == 1003 || (contentType == 0 && tags == "合集")
     fun toJson() = JSONObject().put("id",id).put("title",title).put("cover",cover).put("description",description).put("badge",badge).put("tags",tags).put("release",release?.toJson()).put("contentType",contentType).put("seasonIndex",seasonIndex)
-    companion object { fun fromJson(o: JSONObject) = Series(o.str("id"),seriesTitle(o.str("title")),o.str("cover"),o.str("description"),o.str("badge"),o.str("tags"),o.optJSONObject("release")?.let { ReleaseSchedule.fromJson(it) },o.optInt("contentType"),o.optInt("seasonIndex").coerceAtLeast(0)) }
+        .apply { recommendation?.let { put("recommendation", it.toJson()) } }
+    companion object { fun fromJson(o: JSONObject) = Series(o.str("id"),seriesTitle(o.str("title")),o.str("cover"),o.str("description"),o.str("badge"),o.str("tags"),o.optJSONObject("release")?.let { ReleaseSchedule.fromJson(it) },o.optInt("contentType"),o.optInt("seasonIndex").coerceAtLeast(0),o.optJSONObject("recommendation")?.let { RecommendationMaterial.fromJson(it) }) }
 }
 /** 详情页附带的社交数据，缺失时各字段保持默认空值，调用方按需隐藏。 */
 data class SeriesSocial(val rating: Double = 0.0, val ratingCount: String = "", val favoriteText: String = "", val heatText: String = "") {
@@ -292,6 +293,7 @@ open class ContentRepository(
         filterIds: Set<String>,
         account: AccountCredentials?,
         bottomTabRefresh: Boolean = false,
+        requestContext: RecommendationRequestContext? = null,
     ): RecommendationPage {
         val values = linkedMapOf(
             "cell_id" to next.cellId,
@@ -311,6 +313,7 @@ open class ContentRepository(
         if (bottomTabRefresh) {
             values["refresh_action_info"] = JSONObject().put("refresh_type", 2).toString()
         }
+        requestContext?.appendTo(values, refresh = bottomTabRefresh, initial = false)
         return RecommendationParser.next(catalogJson("$API/reading/bookapi/bookmall/cell/change/v", values, account), next)
     }
 
@@ -322,10 +325,11 @@ open class ContentRepository(
         filterIds: Set<String>,
         account: AccountCredentials?,
         bottomTabRefresh: Boolean = false,
+        requestContext: RecommendationRequestContext? = null,
     ): RecommendationPage {
         val values = linkedMapOf(
             "tab_type" to channel.tabType.toString(),
-            "offset" to (next?.tabOffset ?: 0L).toString(),
+            "offset" to (if (bottomTabRefresh) 0L else next?.tabOffset ?: 0L).toString(),
             "client_req_type" to requestType,
             "bottom_tab_type" to "7",
             "landing_bottom_tab_type" to "7",
@@ -339,8 +343,15 @@ open class ContentRepository(
             if (next.tabVersion.isNotBlank()) values["tab_version"] = next.tabVersion
         }
         if (filterIds.isNotEmpty()) values["filter_ids"] = filterIds.joinToString(",")
-        if (bottomTabRefresh) values["refresh_action_info"] = JSONObject().put("refresh_type", 2).toString()
-        return RecommendationParser.initial(catalogJson("$API/reading/bookapi/bookmall/tab/v", values, account), channel)
+        if (bottomTabRefresh) {
+            values["session_id"] = ""
+            values["refresh_action_info"] = JSONObject().put("refresh_type", 2).toString()
+        }
+        requestContext?.appendTo(values, refresh = bottomTabRefresh, initial = next == null)
+        val page = RecommendationParser.initial(catalogJson("$API/reading/bookapi/bookmall/tab/v", values, account), channel)
+        if (next == null || bottomTabRefresh) return page
+        val context = page.context?.copy(firstScreenImpressionGids = next.firstScreenImpressionGids)
+        return page.copy(cursor = if (page.cursor == null) null else context, context = context)
     }
 
     /** 首屏、续页和刷新各交付一次实际响应；空页不在网络层私自重试。 */
@@ -350,22 +361,25 @@ open class ContentRepository(
         filterIds: Set<String> = emptySet(),
         channel: HomeFeedChannel = HomeFeedChannel.RECOMMEND,
         bottomTabRefresh: Boolean = false,
+        requestContext: RecommendationRequestContext? = null,
     ): RecommendationPage {
         if (cursor != null && cursor.channel != channel) {
             throw IllegalArgumentException("分页信息不属于当前频道，请刷新重试")
         }
         val currentAccount = feedAccount
         val account = if (currentAccount?.cookie.isNullOrBlank()) null else currentAccount
+        val filters = filterIds + requestContext?.filterIds.orEmpty()
         if (cursor == null) {
-            return recommendationTabPage(channel, null, if (refresh && !bottomTabRefresh) "1026" else "3",
-                filterIds, account)
+            // 没有单元上下文时仍按本次刷新动作走 tab 请求，不能退回普通 Open 丢掉刷新原因。
+            return recommendationTabPage(channel, null, if (bottomTabRefresh) "1" else if (refresh) "1026" else "3",
+                filters, account, bottomTabRefresh, requestContext)
         }
         if (!cursor.bottomUnlimited) {
-            return recommendationTabPage(channel, cursor, if (bottomTabRefresh) "1" else "2", filterIds,
-                account, bottomTabRefresh)
+            return recommendationTabPage(channel, cursor, if (bottomTabRefresh) "1" else "2", filters,
+                account, bottomTabRefresh, requestContext)
         }
         val continuation = if (bottomTabRefresh) cursor.copy(offset = 0L) else cursor
-        return nextRecommendationPage(continuation, filterIds, account, bottomTabRefresh)
+        return nextRecommendationPage(continuation, filters, account, bottomTabRefresh, requestContext)
     }
 
     /** 海报网格按真实游标补足一批；刷剧单列直接使用 recommendations 的单次结果。 */

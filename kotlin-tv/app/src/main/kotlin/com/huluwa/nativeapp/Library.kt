@@ -47,7 +47,10 @@ class Library(context: Context) {
     private var index: LibraryIndex? = null
     private val homes = mutableMapOf<ContentType, CatalogPage>()
     private val homeSavedAt = mutableMapOf<ContentType, Long>()
-    private data class CachedRecommendations(val items: List<Series>, val savedAt: Long)
+    private data class CachedRecommendations(
+        val items: List<Series>, val savedAt: Long,
+        val history: List<RecommendationMaterial> = emptyList(),
+    )
     private val recommendationCaches = mutableMapOf<String, CachedRecommendations>()
     private val tvHomes = mutableMapOf<String, CatalogPage>()
     private val tvHomeSavedAt = mutableMapOf<String, Long>()
@@ -97,6 +100,7 @@ class Library(context: Context) {
                 retired.forEach { check(it.awaitClosed(30, TimeUnit.SECONDS)) { "上次观看记录仍在保存，请稍后重试" } }
                 synchronized(retiredWrites) { retiredWrites.removeAll(retired.toSet()) }
                 val values = prefs.all
+                PortraitRecommendationSession.initialize(homePrefs, values.isEmpty())
                 val loaded = LibraryDisk.decode(values)
                 val now = System.currentTimeMillis()
                 val cached = mutableMapOf<ContentType, CatalogPage>()
@@ -136,7 +140,13 @@ class Library(context: Context) {
                     val raw = value as? String ?: return@mapNotNull null
                     CatalogSnapshot.decode(raw, now, maxItems = PHONE_CACHE_ITEMS, maxAgeMillis = Long.MAX_VALUE)
                         ?.takeIf { it.items.isNotEmpty() }?.let { page ->
-                            key to CachedRecommendations(page.items, org.json.JSONObject(raw).getLong("savedAt"))
+                            val value = org.json.JSONObject(raw)
+                            val history = value.optJSONArray("feed_history")
+                            val materials = if (history == null) emptyList() else
+                                (0 until minOf(history.length(), 60)).mapNotNull { index ->
+                                    history.optJSONObject(index)?.let { RecommendationMaterial.fromJson(it) }
+                                }
+                            key to CachedRecommendations(page.items, value.getLong("savedAt"), materials)
                         }
                 }.sortedByDescending { it.second.savedAt }.take(RECOMMENDATION_CACHE_ENTRIES).toMap()
                 val staleRecommendationKeys = recommendationValues.keys - recommendations.keys
@@ -356,8 +366,41 @@ class Library(context: Context) {
     /** 手机首页按登录态、展示模式和频道保存展示数据，分页会话不落盘。 */
     fun cachedRecommendations(account: AccountCredentials?, mode: PortraitHomeMode, channel: HomeFeedChannel): List<Series> {
         state()
-        return recommendationCaches[recommendationCacheKey(account, mode, channel)]?.items.orEmpty()
+        val cache = recommendationCaches[recommendationCacheKey(account, mode, channel)] ?: return emptyList()
+        if (mode != PortraitHomeMode.IMMERSIVE) return cache.items
+        // 冷启动候选只保留一天；消费历史独立保留，不再每次重播列表第一部。
+        if (System.currentTimeMillis() - cache.savedAt !in 0..86_400_000L) return emptyList()
+        val seen = cache.history.mapTo(hashSetOf()) { it.seriesId }
+        val lastIndex = cache.items.indexOfFirst { it.id == cache.history.lastOrNull()?.seriesId }
+        val candidates = cache.items.drop(lastIndex + 1) + cache.items.take(lastIndex + 1)
+        return candidates.filter { it.id !in seen }
     }
+
+    fun recommendationHistory(account: AccountCredentials?, channel: HomeFeedChannel): List<RecommendationMaterial> {
+        state()
+        return recommendationCaches[recommendationCacheKey(account, PortraitHomeMode.IMMERSIVE, channel)]?.history.orEmpty()
+    }
+
+    /** 只由刷剧真实选页上报；预加载、收到列表及后台页面均不算已浏览。 */
+    fun recordRecommendationExposure(series: Series, candidates: List<Series>, account: AccountCredentials?, channel: HomeFeedChannel) {
+        state()
+        val key = recommendationCacheKey(account, PortraitHomeMode.IMMERSIVE, channel)
+        val old = recommendationCaches[key] ?: return
+        val material = RecommendationMaterial.fromSeries(series)
+        val retained = phoneCacheItems(listOf(series) + candidates)
+        if (old.history.lastOrNull() == material && old.items == retained) return
+        val history = (old.history.filterNot { it.seriesId == series.id } + material).takeLast(60)
+        // 单独滚动冷启动候选窗口，不能始终缓存整个长列表最前面的 120 部。
+        val cache = CachedRecommendations(retained, System.currentTimeMillis(), history)
+        recommendationCaches[key] = cache
+        homeWrites.submit(mapOf(key to { encodeRecommendations(cache) }))
+    }
+
+    private fun encodeRecommendations(cache: CachedRecommendations): String {
+        return org.json.JSONObject(CatalogSnapshot.encode(cache.items, true, cache.savedAt, maxItems = PHONE_CACHE_ITEMS))
+            .put("feed_history", org.json.JSONArray(cache.history.map(RecommendationMaterial::toJson))).toString()
+    }
+
     fun cacheRecommendations(items: List<Series>, account: AccountCredentials?, mode: PortraitHomeMode, channel: HomeFeedChannel) {
         state()
         val retained = phoneCacheItems(items)
@@ -365,10 +408,9 @@ class Library(context: Context) {
         if (retained.isEmpty()) return
         val key = recommendationCacheKey(account, mode, channel)
         val now = System.currentTimeMillis()
-        recommendationCaches[key] = CachedRecommendations(retained, now)
-        val batch = linkedMapOf<String, () -> Any?>(key to {
-            CatalogSnapshot.encode(retained, true, now, maxItems = PHONE_CACHE_ITEMS)
-        })
+        val cache = CachedRecommendations(retained, now, recommendationCaches[key]?.history.orEmpty())
+        recommendationCaches[key] = cache
+        val batch = linkedMapOf<String, () -> Any?>(key to { encodeRecommendations(cache) })
         recommendationCaches.entries.filter { it.key != key }.sortedByDescending { it.value.savedAt }
             .drop(RECOMMENDATION_CACHE_ENTRIES - 1).map { it.key }.forEach { old ->
                 recommendationCaches.remove(old)

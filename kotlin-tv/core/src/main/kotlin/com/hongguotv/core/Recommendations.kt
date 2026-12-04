@@ -12,6 +12,72 @@ enum class HomeFeedChannel(val label: String, val tabType: Int) {
     RECOMMEND("推荐", 16);
 }
 
+/** 保留服务端的推荐组及过滤信息；作品 ID 和推荐组 ID 不能互相替代。 */
+data class RecommendationMaterial(
+    val seriesId: String,
+    val groupId: String = "",
+    val recFilterInfo: String = "",
+) {
+    val filterId get() = groupId.ifBlank { seriesId }
+
+    fun toJson(): JSONObject = JSONObject().put("series_id", seriesId).put("recommend_group_id", groupId)
+        .apply { if (recFilterInfo.isNotBlank()) put("rec_filter_info", JSONObject(recFilterInfo)) }
+
+    companion object {
+        fun fromSeries(series: Series): RecommendationMaterial = series.recommendation ?: RecommendationMaterial(series.id)
+
+        fun fromJson(value: JSONObject): RecommendationMaterial? {
+            val id = value.str("series_id")
+            if (!id.matches(Regex("[0-9]{1,30}")) || id == "0") return null
+            val info = value.optJSONObject("rec_filter_info")
+            val group = value.str("recommend_group_id").ifBlank { info?.str("rec_group_id").orEmpty() }
+                .takeIf { it.toLongOrNull()?.let { number -> number > 0L } == true }.orEmpty()
+            return RecommendationMaterial(id, group, info?.toString().orEmpty())
+        }
+    }
+}
+
+/** 单次请求的不可变现场；会话来自进程，材料来自当前频道，最近曝光只记录实际选中的剧。 */
+data class RecommendationRequestContext(
+    val sessionUuid: String,
+    val screenWidthPx: Int,
+    val coldStart: Boolean = false,
+    val firstVideoFeedRequest: Boolean = false,
+    val firstAppLaunch: Boolean = false,
+    val materials: List<RecommendationMaterial> = emptyList(),
+    val latestImpressionGids: List<String> = emptyList(),
+    val firstScreenImpressionGids: List<Long> = emptyList(),
+    val currentSeriesId: String = "",
+) {
+    val filterIds: Set<String> get() = materials.mapTo(linkedSetOf()) { it.filterId }.apply {
+        if (currentSeriesId.isNotBlank()) add(currentSeriesId)
+    }
+
+    fun appendTo(values: MutableMap<String, String>, refresh: Boolean, initial: Boolean) {
+        values["session_uuid"] = sessionUuid
+        if (screenWidthPx > 0) values["screen_width_px"] = screenWidthPx.toString()
+        values["bottom_tab_type"] = "7"
+        if (initial) {
+            values["video_tab_cold_start"] = if (coldStart) "1" else "0"
+            if (firstVideoFeedRequest) values["is_video_feed_tab_first_request_cold_start"] = "true"
+        }
+        // cold_start_session 表示首次安装启动，不能把每次杀进程重开都当成新用户。
+        if (firstAppLaunch && values["offset"] == "0") values["cold_start_session"] = "1"
+        val infos = materials.mapNotNull { material ->
+            material.recFilterInfo.takeIf(String::isNotBlank)?.let { JSONObject(it) }
+        }.distinctBy { it.toString() }
+        if (infos.isNotEmpty()) values["rec_filter_info_list"] = JSONArray(infos).toString()
+        if (!initial) values["first_screen_impression_gids"] = JSONArray(firstScreenImpressionGids).toString()
+        if (refresh) {
+            values["refresh_action_info"] = JSONObject().put("refresh_type", 2)
+                .put("first_screen_impression_gids", JSONArray(firstScreenImpressionGids))
+                .put("has_active_refresh", false)
+                .put("latest_impression_gids", latestImpressionGids.joinToString(","))
+                .toString()
+        }
+    }
+}
+
 /** 每个频道持有自己的书城单元、计划、会话及服务端分页位置。 */
 data class RecommendationCursor(
     val cellId: String,
@@ -26,6 +92,7 @@ data class RecommendationCursor(
     val bottomUnlimited: Boolean = true,
     val tabOffset: Long = 0L,
     val npsInsertRankJson: String = "",
+    val firstScreenImpressionGids: List<Long> = emptyList(),
 )
 data class RecommendationPage(
     val items: List<Series>,
@@ -61,20 +128,40 @@ internal object RecommendationParser {
             if (count > 0) "全 $count 集" else "")
     }
 
+    private fun withMaterial(item: Series, vararg rows: JSONObject): Series {
+        var group = ""
+        var info: JSONObject? = null
+        for (row in rows) {
+            if (group.isBlank()) group = row.str("recommend_group_id")
+            if (info == null) {
+                val raw = row.opt("rec_filter_info").takeUnless { it == JSONObject.NULL }
+                    ?: row.optJSONObject("cell_extra_data")?.opt("rec_filter_info")
+                info = when (raw) {
+                    is JSONObject -> raw
+                    is String -> runCatching { JSONObject(raw) }.getOrNull()
+                    else -> null
+                }
+            }
+        }
+        val value = JSONObject().put("series_id", item.id).put("recommend_group_id", group)
+        if (info != null) value.put("rec_filter_info", info)
+        return item.copy(recommendation = RecommendationMaterial.fromJson(value))
+    }
+
     private fun collect(cell: JSONObject, out: MutableList<Series>, depth: Int = 0) {
         if (depth > 12) return
         for (video in rows(cell.opt("video_data"))) {
             val detail = video.optJSONObject("video_detail") ?: video
             val item = series(detail, video)
-            if (item != null) out.add(item)
+            if (item != null) out.add(withMaterial(item, detail, video, cell))
             for (child in rows(detail.opt("video_detail_list"))) {
                 val nested = series(child)
-                if (nested != null) out.add(nested)
+                if (nested != null) out.add(withMaterial(nested, child, video, cell))
             }
         }
         for (detail in rows(cell.optJSONObject("video_detail")?.opt("video_detail_list"))) {
             val item = series(detail)
-            if (item != null) out.add(item)
+            if (item != null) out.add(withMaterial(item, detail, cell))
         }
         for (book in rows(cell.opt("book_data"))) {
             val id = book.str("book_id")
@@ -137,6 +224,8 @@ internal object RecommendationParser {
             bottomUnlimited = tab.optBoolean("bottom_unlimited", false),
             tabOffset = tab.optLong("next_offset", 0L),
             npsInsertRankJson = tab.optJSONObject("nps_insert_rank")?.toString().orEmpty(),
+            firstScreenImpressionGids = items.mapNotNull { it.recommendation?.groupId?.toLongOrNull() }
+                .distinct().take(9),
         )
         val cursor = if (context.bottomUnlimited || tab.optBoolean("has_more", false)) context else null
         val unique = items.distinctBy(Series::id)

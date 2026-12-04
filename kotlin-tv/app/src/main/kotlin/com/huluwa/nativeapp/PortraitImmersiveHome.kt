@@ -19,6 +19,7 @@ import androidx.media3.ui.PlayerView
 import androidx.viewpager2.widget.ViewPager2
 import com.hongguotv.core.ContentRepository
 import com.hongguotv.core.HomeFeedChannel
+import com.hongguotv.core.RecommendationMaterial
 import com.hongguotv.core.Series
 import java.io.Closeable
 
@@ -340,20 +341,24 @@ internal class PortraitImmersiveHome(
         return false
     }
 
-    fun finishRefresh(fresh: List<Series>) {
+    fun finishRefresh(fresh: List<Series>): List<Series> {
         val pending = refreshPending
         cancelRefresh()
-        if (closed || !pending || activeChannel != activity.homeFeedChannelPhone) return
+        if (closed || !pending || activeChannel != activity.homeFeedChannelPhone) return fresh
+        val consumed = seenSeriesIds()
+        val hidden = activity.phoneLibrary.hidden()
+        val freshCandidates = fresh.filter { it.id !in consumed && it.id !in hidden }
+        // 服务端本批全是已浏览内容时，仍可消费本频道已经缓存的未看候选。
+        val candidates = freshCandidates.ifEmpty { items.drop(pager.currentItem + 1).filter { it.id !in consumed && it.id !in hidden } }
         val previous = items.take(pager.currentItem + 1)
         val previousId = items.getOrNull(pager.currentItem)?.id.orEmpty()
         val seen = HashSet<String>()
-        val hidden = activity.phoneLibrary.hidden()
         val next = ArrayList<Series>()
         for (series in previous) {
             if (series.id !in hidden && seen.add(series.id)) next.add(series)
         }
         val firstNewIndex = next.size
-        for (series in fresh) {
+        for (series in candidates) {
             if (series.id !in hidden && seen.add(series.id)) next.add(series)
         }
         historyPrefix = next.take(firstNewIndex)
@@ -364,7 +369,15 @@ internal class PortraitImmersiveHome(
         if (firstNewIndex < next.size) {
             PhoneUi.toast(activity, if (firstNewIndex > 0) "已推荐新内容，向下滑可找回已看视频" else "已推荐新内容")
         } else PhoneUi.toast(activity, "暂时没有新的推荐，已保留刚刚看过的剧")
+        return next.drop(firstNewIndex)
     }
+
+    fun currentSeriesId(): String = if (activeChannel == activity.homeFeedChannelPhone)
+        items.getOrNull(pager.currentItem)?.id.orEmpty() else ""
+
+    /** 与官方 b3/h3 一样带上未消费候选，避免刷新再次发回已经在列表里的推荐组。 */
+    fun recommendationMaterials(): List<RecommendationMaterial> = if (activeChannel == activity.homeFeedChannelPhone)
+        items.drop(pager.currentItem).take(120).map { RecommendationMaterial.fromSeries(it) } else emptyList()
 
     fun cancelRefresh() {
         refreshPending = false
@@ -373,7 +386,9 @@ internal class PortraitImmersiveHome(
 
     fun seenSeriesIds(): Set<String> {
         if (activeChannel != activity.homeFeedChannelPhone) return emptySet()
-        val result = LinkedHashSet<String>(viewedSeriesIds)
+        val result = activity.phoneLibrary.recommendationHistory(activity.phoneFeedAccount(), activeChannel)
+            .mapTo(LinkedHashSet()) { it.seriesId }
+        result.addAll(viewedSeriesIds)
         val current = items.getOrNull(pager.currentItem)
         if (current != null) result.add(current.id)
         return result
@@ -388,7 +403,11 @@ internal class PortraitImmersiveHome(
             renderPosition = pager.currentItem.toFloat()
             settledId = series.id
             pageDragged = false
-            viewedSeriesIds.add(series.id)
+            if (active) {
+                viewedSeriesIds.add(series.id)
+                val candidates = items.drop(pager.currentItem + 1).filter { it.id !in viewedSeriesIds }.take(120)
+                activity.phoneLibrary.recordRecommendationExposure(series, candidates, activity.phoneFeedAccount(), activeChannel)
+            }
         }
         if (selectedId != series.id || previewState?.seriesId != series.id) {
             val previousIndex = items.indexOfFirst { it.id == selectedId }
@@ -587,6 +606,7 @@ internal class PortraitImmersiveHome(
 
     fun setActive(next: Boolean) {
         if (closed) return
+        val activated = next && !active
         active = next
         updateHeader(headerRefreshing)
         removeCallbacks(this)
@@ -594,6 +614,7 @@ internal class PortraitImmersiveHome(
         playback.setActive(next && isShown && isAttachedToWindow && items.isNotEmpty())
         updatePausedButton()
         if (next) {
+            if (activated) post(::selectCurrentPage)
             updateFavoriteButton()
             postDelayed(this, 500)
             showSwipeHint()

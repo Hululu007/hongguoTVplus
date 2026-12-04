@@ -7186,6 +7186,8 @@ class MainActivity: Activity() {
         get() {
             return phoneHomeFeedChannel
         }
+    fun phoneFeedAccount(): AccountCredentials? = repository.feedAccount
+
     val homeFeedRefreshingPhone: Boolean
         get() {
             return phoneHomeRefreshing
@@ -7318,8 +7320,13 @@ class MainActivity: Activity() {
             refresh -> result.items
             else -> result.items+previous
         }
-        val unique=combined.distinctBy(Series::id)
+        var unique=combined.distinctBy(Series::id)
         if(phoneRecommendationKey.mode==PortraitHomeMode.IMMERSIVE) {
+            if(!more && !refresh) {
+                val consumed=library.recommendationHistory(account,phoneRecommendationKey.channel).mapTo(hashSetOf()) { it.seriesId }
+                val playing=phoneImmersiveHome?.currentSeriesId().orEmpty()
+                unique=unique.filter { it.id==playing || it.id !in consumed }
+            }
             phoneRecommendationItems=unique
             phoneRecommendationCursor=result.cursor
         } else {
@@ -7335,9 +7342,11 @@ class MainActivity: Activity() {
         phoneRecommendationDiagnostic=result.diagnostic
         RuntimeLog.add("recommendations ${result.diagnostic} total=${phoneRecommendationItems.size} " +
             "visible=${phoneRecommendationItems.count { it.id !in library.hidden() }} finished=$finished")
-        // 每批已展示数据都写入所属账号、模式和频道的 SP 快照。
+        if(finished && refresh && !more && phoneRecommendationKey.mode==PortraitHomeMode.IMMERSIVE) {
+            phoneRecommendationItems=phoneImmersiveHome?.finishRefresh(result.items) ?: phoneRecommendationItems
+        }
+        // 写入实际保留的候选，并保留该账号、频道的消费记录。
         library.cacheRecommendations(phoneRecommendationItems,account,phoneRecommendationKey.mode,phoneRecommendationKey.channel)
-        if(finished && refresh && !more) phoneImmersiveHome?.finishRefresh(result.items)
         renderPhone()
         // 本批推荐展示后即可收起刷新圈。
         retainedPhoneCatalogs["home"]?.refreshLayout?.finishRefresh()
@@ -7349,7 +7358,7 @@ class MainActivity: Activity() {
         private val account: AccountCredentials?,
         private val previous: List<Series>,
         private val cursor: RecommendationCursor?,
-        private val seen: Set<String>,
+        private val requestContext: RecommendationRequestContext?,
         private val more: Boolean,
         private val refresh: Boolean,
         private val ticket: Int,
@@ -7359,10 +7368,10 @@ class MainActivity: Activity() {
         override fun invoke(): RecommendationPage {
             scope=RequestScope.current()
             if(key.mode==PortraitHomeMode.IMMERSIVE) {
-                return repository.recommendations(cursor,refresh=refresh,filterIds=seen,channel=key.channel,
-                    bottomTabRefresh=refresh)
+                return repository.recommendations(cursor,refresh=refresh,channel=key.channel,
+                    bottomTabRefresh=refresh,requestContext=requestContext)
             }
-            return repository.recommendationBatch(cursor,refresh=refresh,filterIds=seen,
+            return repository.recommendationBatch(cursor,refresh=refresh,
                 channel=key.channel,onPage=::partial)
         }
 
@@ -7421,9 +7430,18 @@ class MainActivity: Activity() {
         preparePhoneRecommendations()
         val cursor=if(more) phoneRecommendationCursor ?: return
             else if(refresh && phoneRecommendationKey.mode==PortraitHomeMode.IMMERSIVE) phoneRecommendationContext else null
-        val seen=if(phoneRecommendationKey.mode==PortraitHomeMode.IMMERSIVE && (more || refresh))
-            phoneImmersiveHome?.seenSeriesIds().orEmpty() else emptySet()
-        val request=PhoneRecommendationRequest(phoneRecommendationKey,repository.feedAccount,phoneRecommendationItems,cursor,seen,more,refresh,generation)
+        val requestContext=if(phoneRecommendationKey.mode==PortraitHomeMode.IMMERSIVE) {
+            val history=library.recommendationHistory(repository.feedAccount,phoneRecommendationKey.channel)
+            val candidates=phoneImmersiveHome?.recommendationMaterials()?.takeIf { it.isNotEmpty() }
+                ?: phoneRecommendationItems.map { RecommendationMaterial.fromSeries(it) }
+            PortraitRecommendationSession.request(phoneRecommendationKey.channel,resources.displayMetrics.widthPixels).copy(
+                materials=(history+candidates).distinct(),
+                latestImpressionGids=history.mapNotNull { it.groupId.takeIf(String::isNotBlank) }.takeLast(10),
+                firstScreenImpressionGids=phoneRecommendationContext?.firstScreenImpressionGids.orEmpty(),
+                currentSeriesId=phoneImmersiveHome?.currentSeriesId().orEmpty())
+        } else null
+        val request=PhoneRecommendationRequest(phoneRecommendationKey,repository.feedAccount,phoneRecommendationItems,cursor,
+            requestContext,more,refresh,generation)
         phoneRecommendationError=""; phoneRecommendationFailedMore=more
         work(request,request::complete,request::fail)
         // work 先取消旧请求，随后才启动当前加载状态和顶部分类加载圈。
