@@ -39,9 +39,6 @@ internal class PortraitImmersiveHome(
     private val title = PortraitUi.text(activity, "", 24f, Color.WHITE)
     private val metadata = PortraitUi.text(activity, "", 12f, Color.rgb(214, 222, 211))
     private val continueLabel = PortraitUi.text(activity, "继续观看", 14f, Color.WHITE)
-    private val favoriteLabel = PortraitUi.text(activity, "收藏", 11f, Color.WHITE)
-    private val favoriteIcon = ImageView(activity)
-    private val favorite = PortraitUi.column(activity)
     private val paused = ImageView(activity)
     private val message = PortraitUi.text(activity, "正在加载推荐…", 14f, Color.WHITE)
     private val swipeHint = PortraitUi.text(activity, "⌃  上滑，发现下一部", 12f, Color.WHITE)
@@ -75,7 +72,6 @@ internal class PortraitImmersiveHome(
         addGradient(false)
         buildHeader()
         buildInformation()
-        buildFavorite()
         paused.setImageResource(R.drawable.ic_play_arrow)
         paused.setColorFilter(Color.WHITE)
         paused.setPadding(dp(17), dp(17), dp(17), dp(17))
@@ -125,7 +121,6 @@ internal class PortraitImmersiveHome(
         status.background = PortraitStyle.shape(activity, Color.argb(145, 5, 14, 13), 14,
             Color.argb(100, 100, 135, 108))
         val statusParams = LinearLayout.LayoutParams(-2, -2)
-        statusParams.rightMargin = dp(56)
         information.addView(status, statusParams)
         title.setTypeface(null, Typeface.BOLD)
         title.maxLines = 2
@@ -142,13 +137,11 @@ internal class PortraitImmersiveHome(
         title.compoundDrawablePadding = dp(8)
         val titleParams = LinearLayout.LayoutParams(-2, -2)
         titleParams.topMargin = dp(8)
-        titleParams.rightMargin = dp(56)
         information.addView(title, titleParams)
         metadata.maxLines = 1
         metadata.ellipsize = TextUtils.TruncateAt.END
         val metadataParams = LinearLayout.LayoutParams(-1, -2)
         metadataParams.topMargin = dp(3)
-        metadataParams.rightMargin = dp(56)
         information.addView(metadata, metadataParams)
         val actions = PortraitUi.row(activity)
         val watch = PortraitUi.row(activity)
@@ -195,25 +188,6 @@ internal class PortraitImmersiveHome(
         stage.addView(information, LayoutParams(-1, -2, Gravity.BOTTOM))
     }
 
-    private fun buildFavorite() {
-        favorite.gravity = Gravity.CENTER
-        favorite.setPadding(dp(5), dp(5), dp(5), dp(5))
-        favorite.tag = "favorite"
-        favorite.isFocusable = true
-        favorite.setOnClickListener(this)
-        favoriteIcon.setImageResource(R.drawable.ic_phone_star)
-        favoriteIcon.setPadding(dp(11), dp(11), dp(11), dp(11))
-        favoriteIcon.background = PortraitStyle.shape(activity, Color.argb(190, 12, 26, 24), 25)
-        favoriteIcon.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
-        favorite.addView(favoriteIcon, LinearLayout.LayoutParams(dp(50), dp(50)))
-        favoriteLabel.gravity = Gravity.CENTER
-        val labelParams = LinearLayout.LayoutParams(-1, -2)
-        labelParams.topMargin = dp(5)
-        favorite.addView(favoriteLabel, labelParams)
-        favorite.visibility = View.GONE
-        stage.addView(favorite, LayoutParams(dp(60), -2, Gravity.BOTTOM or Gravity.RIGHT))
-    }
-
     private fun addGradient(top: Boolean) {
         val colors = if (top) intArrayOf(Color.argb(185, 0, 0, 0), Color.TRANSPARENT)
             else intArrayOf(Color.TRANSPARENT, Color.argb(80, 0, 0, 0), Color.argb(245, 0, 0, 0))
@@ -244,10 +218,6 @@ internal class PortraitImmersiveHome(
         val infoParams = information.layoutParams as LayoutParams
         infoParams.bottomMargin = dp(82) + bottom
         information.layoutParams = infoParams
-        val favoriteParams = favorite.layoutParams as LayoutParams
-        favoriteParams.rightMargin = dp(10)
-        favoriteParams.bottomMargin = dp(220) + bottom
-        favorite.layoutParams = favoriteParams
     }
 
     fun update(loading: Boolean) {
@@ -264,7 +234,6 @@ internal class PortraitImmersiveHome(
         }
         replaceItems(next, anchor)
         information.visibility = if (items.isEmpty()) View.GONE else View.VISIBLE
-        favorite.visibility = information.visibility
         message.visibility = if (items.isEmpty()) View.VISIBLE else View.GONE
         message.text = when {
             loading -> "正在加载${activeChannel.label}…"
@@ -272,7 +241,6 @@ internal class PortraitImmersiveHome(
             else -> "暂时没有${activeChannel.label}内容，轻点重新加载"
         }
         message.isEnabled = !loading
-        updateFavorite()
         if (items.isEmpty()) playback.clearSelection()
         else post(::selectCurrentPage)
     }
@@ -293,7 +261,6 @@ internal class PortraitImmersiveHome(
         progress.progress = 0
         paused.visibility = View.GONE
         information.visibility = View.GONE
-        favorite.visibility = View.GONE
         removeCallbacks(hideHint)
         swipeHint.visibility = View.GONE
         message.text = "正在加载${activeChannel.label}…"
@@ -402,7 +369,6 @@ internal class PortraitImmersiveHome(
         playback.select(series)
         attachPlayer()
         playback.setActive(active && isShown && isAttachedToWindow)
-        updateFavorite()
         // 官方 z → m2 由真实选页触发预加载；同一项的数据更新不会自动补空页或重复页。
         if (loadMore && active && pager.currentItem >= items.size - 4 && activity.recommendationHasMorePhone) {
             activity.loadMorePhone()
@@ -446,15 +412,6 @@ internal class PortraitImmersiveHome(
         paused.visibility = if (!state.showCover && !state.playing && !state.buffering && !state.ended && !state.failed) View.VISIBLE else View.GONE
     }
 
-    private fun updateFavorite() {
-        val series = items.getOrNull(pager.currentItem) ?: return
-        val saved = activity.phoneLibrary.favorite(series.id)
-        favoriteIcon.setColorFilter(if (saved) Color.rgb(151, 201, 110) else Color.WHITE)
-        favoriteLabel.text = if (saved) "已收藏" else "收藏"
-        favorite.contentDescription = if (saved) "取消收藏${series.title}" else "收藏${series.title}"
-        favorite.isSelected = saved
-    }
-
     private fun selectTab(tab: String) {
         if (tab == "home") activity.refreshHomePhone()
         else activity.switchPhoneTab(tab)
@@ -477,12 +434,6 @@ internal class PortraitImmersiveHome(
             "detail" -> {
                 val series = items.getOrNull(pager.currentItem) ?: return
                 activity.openDetailPhone(series)
-            }
-            "favorite" -> {
-                val series = items.getOrNull(pager.currentItem) ?: return
-                activity.phoneFavoriteMonitor.stop()
-                activity.phoneLibrary.toggle(series)
-                updateFavorite()
             }
             "picture" -> if (previewState?.ended == true) continueWatching() else playback.toggle()
         }
@@ -573,6 +524,10 @@ internal class PortraitImmersiveHome(
         // 预览回调仅对横屏素材提供比例；竖屏等比铺满，横屏等比显示并保留黑底。
         surface.resizeMode = if (ratio == null) AspectRatioFrameLayout.RESIZE_MODE_ZOOM
             else AspectRatioFrameLayout.RESIZE_MODE_FIT
+        // 横版画面和暂停按钮一起上移；切回竖版或清空播放时恢复原位。
+        val offset = if (ratio == null) 0f else -dp(30).toFloat()
+        surface.translationY = offset
+        paused.translationY = offset
     }
 
     private fun upcoming(): List<Triple<Series, String?, Int>> {
