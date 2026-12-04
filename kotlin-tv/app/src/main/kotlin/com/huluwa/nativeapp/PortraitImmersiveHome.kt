@@ -169,10 +169,11 @@ internal class PortraitImmersiveHome(
         metadataParams.topMargin = dp(8)
         information.addView(metadata, metadataParams)
         val actions = PortraitUi.row(activity)
+        actions.gravity = Gravity.TOP
         val watch = PortraitUi.row(activity)
         watch.gravity = Gravity.CENTER
-        watch.background = PortraitStyle.selectable(activity, Color.argb(40, 255, 255, 255), 12,
-            Color.argb(65, 255, 255, 255))
+        watch.background = PortraitStyle.selectable(activity, Color.argb(28, 255, 255, 255), 12,
+            Color.argb(45, 255, 255, 255))
         watch.tag = "watch"
         watch.isFocusable = true
         watch.setOnClickListener(this)
@@ -198,7 +199,6 @@ internal class PortraitImmersiveHome(
         favoriteParams.leftMargin = dp(8)
         actions.addView(favoriteButton, favoriteParams)
         val actionParams = LinearLayout.LayoutParams(-1, dp(44))
-        actionParams.topMargin = dp(14)
         information.addView(actions, actionParams)
         progress.max = 1000
         progress.progressTintList = android.content.res.ColorStateList.valueOf(Color.WHITE)
