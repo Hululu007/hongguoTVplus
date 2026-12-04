@@ -2,6 +2,7 @@
 package com.hongguotv.core
 
 import okhttp3.OkHttpClient
+import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.Protocol
 import okhttp3.Request
 import okhttp3.Response
@@ -214,6 +215,17 @@ class MobileRankingTest {
         assertThrows(IllegalArgumentException::class.java) { repo.mobileRanking(cursor = signedIn.cursor) }
         repo.mobileRanking()
         assertEquals(listOf("0", "1", "0"), logins)
+    }
+
+    @Test fun `真实签名保留请求登录标记且不沿用设备档案的游客标记`() {
+        val store = InMemorySignerProfileStore()
+        store.save(SignerProfile(VendorConstants.device + mapOf(
+            "device_id" to "1905892595378490", "iid" to "1905892595382586", "user_is_login" to "0"), VendorConstants.APP_UA))
+        val signer = RemoteSigner(store = store)
+        for (login in listOf("1", "0")) {
+            val signed = signer.sign("https://example.com/reading/bookapi/plan/v1/", mapOf("user_is_login" to login))
+            assertEquals(login, signed.url.toHttpUrl().queryParameter("user_is_login"))
+        }
     }
 
 }

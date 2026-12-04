@@ -72,6 +72,7 @@ open class RemoteSigner(
         /**
          * 这些字段必须与设备档案一致，本机传了也不采纳。
          * 保留给上层：业务参数与本机身份冲突时，以档案为准。
+         * 登录状态由本次业务请求决定，不属于设备指纹。
          */
         val IDENTITY_KEYS =
             setOf(
@@ -79,7 +80,7 @@ open class RemoteSigner(
                 "version_code", "version_name", "manifest_version_code", "update_version_code",
                 "pv_player", "device_platform", "os", "os_api", "os_version", "ssmix", "device_type",
                 "device_brand", "language", "resolution", "dpi", "host_abi", "dragon_device_type",
-                "user_is_login", "compliance_status", "need_personal_recommend", "player_so_load",
+                "compliance_status", "need_personal_recommend", "player_so_load",
                 "is_android_pad_screen",
             )
 
