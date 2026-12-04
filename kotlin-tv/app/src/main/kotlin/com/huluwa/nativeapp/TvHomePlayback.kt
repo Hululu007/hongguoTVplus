@@ -21,6 +21,7 @@ import androidx.media3.exoplayer.LoadControl
 import androidx.media3.exoplayer.source.MediaSource
 import androidx.media3.exoplayer.source.preload.DefaultPreloadManager
 import androidx.media3.exoplayer.source.preload.TargetPreloadStatusControl
+import androidx.media3.exoplayer.upstream.DefaultAllocator
 import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
 import com.hongguotv.core.ContentRepository
@@ -426,14 +427,14 @@ internal class TvHomePlayback(
                         task = null; scope = null; pendingEpisode = null
                         detail = result.first; episodeIndex = result.second; episodeId = result.first.episodes[result.second]
                         try { prepare(remote, result.third) }
-                        catch (_: Exception) { remote.close(); showFailure() }
+                        catch (problem: Exception) { remote.close(); showFailure("播放器初始化", problem) }
                     }
                 }
-            } catch (_: Exception) {
+            } catch (problem: Exception) {
                 prepared?.close()
                 main.post {
                     if (!closed && generation == token && !request.isCancelled) {
-                        task = null; scope = null; showFailure()
+                        task = null; scope = null; showFailure("取址与媒体准备", problem)
                     }
                 }
             }
@@ -744,7 +745,7 @@ internal class TvHomePlayback(
         val resume = rememberedProgress(hit.data.series.id)
             ?.takeIf { !it.completed && it.episodeId == hit.episodeId }?.position ?: 0L
         try { prepare(hit.remote, resume, hit) }
-        catch (_: Exception) { hit.remote.close(); showFailure() }
+        catch (problem: Exception) { hit.remote.close(); showFailure("预加载媒体接管", problem) }
     }
 
     /** 取出预取好的剧；地址临近过期（60 秒口径，同恢复播放）则弃用走正常取址。 */
@@ -851,12 +852,14 @@ internal class TvHomePlayback(
         .setUsage(C.USAGE_MEDIA).setContentType(C.AUDIO_CONTENT_TYPE_MOVIE).build()
 
     private fun createLoadControl(): LoadControl {
-        val delegate = DefaultLoadControl.Builder().setBufferDurationsMs(2_500, 10_000, 500, 1_000)
-            .setTargetBufferBytes(6 * 1024 * 1024).setPrioritizeTimeOverSizeThresholds(true).build()
-        if (!preRenderEnabled) return delegate
-        return object : LoadControl by delegate {
+        // 继承完整实现：Kotlin 接口委托不会转发 Java 默认方法，不能用于 Media3 的生命周期。
+        return object : DefaultLoadControl(
+            DefaultAllocator(true, C.DEFAULT_BUFFER_SEGMENT_SIZE),
+            2_500, 10_000, 500, 1_000, 6 * 1024 * 1024, true, 0, false,
+        ) {
             override fun shouldContinueLoading(parameters: LoadControl.Parameters): Boolean {
-                val loading = delegate.shouldContinueLoading(parameters)
+                val loading = super.shouldContinueLoading(parameters)
+                if (!preRenderEnabled) return loading
                 val timeline = parameters.timeline
                 val id = if (timeline.isEmpty) "" else timeline.getWindow(0, Timeline.Window()).mediaItem.mediaId
                 // 播放线程只读取快照；主视频缓冲不足时备用停止继续下载，最多准备三秒媒体。
@@ -964,7 +967,7 @@ internal class TvHomePlayback(
                             warmRetryAt = android.os.SystemClock.elapsedRealtime() + 60_000
                             releaseStandby()
                             this@apply.prepare(); playWhenReady = active && !userPaused && !scrolling
-                        } else showFailure()
+                        } else showFailure("媒体播放", error)
                     } else if (warming() != null) {
                         warmRetryAt = android.os.SystemClock.elapsedRealtime() + 60_000
                         android.util.Log.i("HongguoTV", "Home pre-render fallback code=${error.errorCode}")
@@ -999,7 +1002,7 @@ internal class TvHomePlayback(
                 pendingEpisode = null
                 android.util.Log.i("HongguoTV", "Home next-episode handover episode=$nextId")
                 try { prepare(warmed, 0L) }
-                catch (_: Exception) { warmed.close(); showFailure() }
+                catch (problem: Exception) { warmed.close(); showFailure("下一集接管", problem) }
             } else {
                 pendingEpisode = episodeIndex + 1 to 0L
                 clearStream(); firstFrame = false; ended = false
@@ -1029,7 +1032,12 @@ internal class TvHomePlayback(
         if (previewProgress.size > 40) previewProgress.remove(previewProgress.keys.first())
     }
 
-    private fun showFailure() {
+    private fun showFailure(stage: String, problem: Throwable) {
+        val cause = generateSequence(problem) { it.cause }.take(6).last()
+        val reason = cause.message.orEmpty().replace(Regex("https?://[^\\s]+"), "<视频地址>").take(300)
+        val code = (problem as? PlaybackException)?.errorCode?.toString() ?: "无"
+        RuntimeLog.add("首页播放失败：阶段=$stage，剧=${series?.id}，集=$episodeId，错误码=$code，" +
+            "异常=${problem.javaClass.simpleName}，原因=${cause.javaClass.simpleName}: $reason")
         checkpoint()
         cancelPrefetchTask()
         failed = true
