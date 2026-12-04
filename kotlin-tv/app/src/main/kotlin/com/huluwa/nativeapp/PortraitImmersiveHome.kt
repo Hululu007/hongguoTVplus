@@ -43,7 +43,7 @@ internal class PortraitImmersiveHome(
     private val information = PortraitUi.column(activity)
     private val title = PortraitUi.text(activity, "", 16f, Color.WHITE)
     private val metadata = PortraitUi.row(activity)
-    private val continueLabel = PortraitUi.text(activity, "继续观看", 14f, Color.WHITE)
+    private val continueLabel = PortraitUi.text(activity, "继续观看", 13f, Color.WHITE)
     private val favoriteButton = ImageView(activity)
     private val paused = ImageView(activity)
     private val message = PortraitUi.text(activity, "正在加载推荐…", 14f, Color.WHITE)
@@ -169,7 +169,7 @@ internal class PortraitImmersiveHome(
         val labelParams = LinearLayout.LayoutParams(-2, -2)
         labelParams.leftMargin = dp(6)
         watch.addView(continueLabel, labelParams)
-        actions.addView(watch, LinearLayout.LayoutParams(0, dp(44), 1f))
+        actions.addView(watch, LinearLayout.LayoutParams(0, dp(40), 1f))
         favoriteButton.setPadding(dp(10), dp(10), dp(10), dp(10))
         favoriteButton.background = PortraitStyle.selectable(activity, Color.TRANSPARENT, 22)
         favoriteButton.tag = "favorite"
@@ -453,11 +453,13 @@ internal class PortraitImmersiveHome(
             updateMetadata(series)
         }
         val next = if (state.ended && number < state.episodeCount) number + 1 else number
-        continueLabel.text = "继续观看 · 第${next}集"
+        continueLabel.text = if (state.episodeCount > 0) {
+            "继续观看 · 第${next}集 · 总${state.episodeCount}集"
+        } else "继续观看 · 第${next}集"
         updatePausedButton()
     }
 
-    /** 题材保留独立圆角标签，刷剧页不展示总集数。 */
+    /** 题材保留独立圆角标签。 */
     private fun updateMetadata(series: Series) {
         val labels = series.tags.split('·', '、', '，', ',', '|', '｜')
             .map(String::trim).filter(String::isNotEmpty).distinct().take(3)
