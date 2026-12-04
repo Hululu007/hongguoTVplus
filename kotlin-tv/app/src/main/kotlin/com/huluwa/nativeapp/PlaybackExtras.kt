@@ -57,6 +57,10 @@ class PlaybackExtras(context: Context) {
         const val MENU_DANMAKU = "danmaku"
         const val UPDOWN_PANEL = "panel"
         const val UPDOWN_SWITCH = "switch"
-        private val DEFAULT_BLOCKED = setOf("加群", "微信", "公众号", "QQ群")
+        /** 内置屏蔽词统一用于默认勾选，以及手机端和电视端的候选列表。 */
+        val DEFAULT_BLOCKED = setOf(
+            "加群", "微信", "公众号", "QQ群", "QQ", "广告", "私聊", "代看", "抖音", "快手",
+            "赞美", "伏笔", "致敬", "忠诚", "高能",
+        )
     }
 }

@@ -5585,7 +5585,7 @@ class MainActivity: Activity() {
     /** 弹幕屏蔽词：常用词多选 + 手动添加自定义词；确认后立即对正在播放的弹幕生效。 */
     private fun showBlockedWordDialog(anchor: View?) {
         if(PhoneDialog.shouldUse(this)) { showPhoneBlockedWordDialog(); return }
-        val presets=listOf("加群","微信","公众号","QQ群","QQ","广告","私聊","代看","抖音","快手")
+        val presets=PlaybackExtras.DEFAULT_BLOCKED.toList()
         val current=extras.blockedWords
         // words/checked 用可变列表：手动添加后要就地插入一行，索引也跟着变长
         val words=(presets+current.filterNot { it in presets }).distinct().toMutableList()
@@ -5713,7 +5713,7 @@ class MainActivity: Activity() {
     }
     /** 手机屏蔽词：使用竖屏分组列表，输入与勾选保留在弹层内，保存后统一生效。 */
     private fun showPhoneBlockedWordDialog() {
-        val presets=listOf("加群","微信","公众号","QQ群","QQ","广告","私聊","代看","抖音","快手")
+        val presets=PlaybackExtras.DEFAULT_BLOCKED.toList()
         val current=extras.blockedWords
         val words=(presets+current.filterNot { it in presets }).distinct().toMutableList()
         val selected=current.toMutableSet()
