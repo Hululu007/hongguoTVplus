@@ -53,7 +53,7 @@ class PortraitPages(
     fun home(page: PortraitListPage): (Boolean) -> Unit {
         val body=column(); page.addBlock(body)
         val header = row()
-        header.addView(listPageTitle(page, "首页"), lp(-2, -2))
+        header.addView(listPageTitle(page, "推荐"), lp(-2, -2))
         val spacer = lp(0, 1)
         spacer.weight = 1f
         header.addView(View(activity), spacer)
@@ -237,7 +237,8 @@ class PortraitPages(
                 empty.text=if(busy) "正在读取榜单…" else "这个榜单暂时是空的，下拉可重新加载"
                 empty.visibility=if(items.isEmpty() && problem.isBlank()) View.VISIBLE else View.GONE
                 error.text=problem; error.visibility=if(problem.isBlank()) View.GONE else View.VISIBLE
-                adapter.submitItems(items,page?.cursor!=null && !busy && problem.isBlank())
+                adapter.submitItems(items,page?.cursor!=null && !busy && problem.isBlank(),
+                    loadingMore=current && activity.rankLoadingMorePhone && items.isNotEmpty())
             }
             update
         }

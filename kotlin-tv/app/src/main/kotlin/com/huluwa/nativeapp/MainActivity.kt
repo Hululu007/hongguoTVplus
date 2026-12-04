@@ -6781,6 +6781,7 @@ class MainActivity: Activity() {
     val mobileRankBoardsPhone get()=phoneRankContents.firstOrNull { it.id==phoneRankContent }?.boards.orEmpty()
     val mobileRankSelectedKeyPhone get()=phoneRankBoard.ifBlank { "_default" }
     val rankLoadingPhone get()=phoneRankLoading
+    val rankLoadingMorePhone get()=phoneRankLoading && phoneRankFailedMore
     private fun mobileRankCacheKey(content: String=phoneRankContent,board: String=phoneRankBoard)="$content|$board"
     fun rankPagePhone(board: String): MobileRankPage?=phoneMobileRankPages[mobileRankCacheKey(board=board.takeUnless { it=="_default" }.orEmpty())]
     fun rankErrorPhone(board: String)=phoneMobileRankErrors[mobileRankCacheKey(board=board.takeUnless { it=="_default" }.orEmpty())].orEmpty()
