@@ -41,7 +41,7 @@ internal class PortraitImmersiveHome(
     private val header = FrameLayout(activity)
     private val channelTabs = ArrayList<FeedChannelTab>()
     private val information = PortraitUi.column(activity)
-    private val title = PortraitUi.text(activity, "", 16f, Color.WHITE)
+    private val title = PortraitUi.text(activity, "", 18f, Color.WHITE)
     private val metadata = PortraitUi.row(activity)
     private val continueLabel = PortraitUi.text(activity, "继续观看", 13f, Color.WHITE)
     private val favoriteButton = ImageView(activity)
