@@ -21,6 +21,7 @@ data class MobileRankContent(val id: String, val name: String, val selected: Boo
 data class MobileRankContext(
     val cellId: String, val rankVersion: String = "",
     val panelSelectedItems: String = "", val backgroundSelectedItems: String = "",
+    val accountGeneration: Long = 0,
 )
 /** 游标仅可续接所属内容和榜单，记录已展示 ID，避免平台分页重复返回。 */
 data class MobileRankCursor(

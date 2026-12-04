@@ -176,4 +176,44 @@ class MobileRankingTest {
         assertEquals("", comic.context!!.rankVersion)
     }
 
+    @Test fun `已登录榜单首屏切榜续页都发送当前账号而非游客票据`() {
+        val cookie = "sessionid=fixture-account; uid_tt=fixture-user"
+        var requests = 0
+        val repo = repository { request ->
+            requests++
+            assertEquals("1", request.url.queryParameter("user_is_login"))
+            assertEquals(cookie, request.header("Cookie"))
+            when (requests) {
+                1 -> plan(cell())
+                2 -> next(cell(id = "102", directory = false))
+                else -> next(cell("human_peak", "103"))
+            }
+        }
+        repo.feedAccount = AccountCredentials(cookie)
+        val first = repo.mobileRanking()
+        assertTrue(first.context!!.accountGeneration > 0)
+        repo.mobileRanking("human", "human_hot_play", first.cursor)
+        repo.mobileRanking("human", "human_peak")
+        assertEquals(3, requests)
+    }
+
+    @Test fun `登录退出后重新建立榜单会话并拒绝旧身份的分页游标`() {
+        val cookie = "sessionid=fixture-account"
+        val logins = mutableListOf<String?>()
+        val repo = repository { request ->
+            logins += request.url.queryParameter("user_is_login")
+            if (logins.size == 2) assertEquals(cookie, request.header("Cookie"))
+            else assertFalse(request.header("Cookie").orEmpty().contains("fixture-account"))
+            plan(cell())
+        }
+        val guest = repo.mobileRanking()
+        repo.feedAccount = AccountCredentials(cookie)
+        assertThrows(IllegalArgumentException::class.java) { repo.mobileRanking(cursor = guest.cursor) }
+        val signedIn = repo.mobileRanking()
+        repo.feedAccount = null
+        assertThrows(IllegalArgumentException::class.java) { repo.mobileRanking(cursor = signedIn.cursor) }
+        repo.mobileRanking()
+        assertEquals(listOf("0", "1", "0"), logins)
+    }
+
 }

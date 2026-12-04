@@ -775,12 +775,14 @@ class MainActivity: Activity() {
         newReleaseWindow=library.newReleaseWindow.takeIf { id -> NEW_RELEASE_WINDOWS.any { it.first==id } } ?: NEW_RELEASE_WINDOWS[0].first
         setupMouseGestures()
         accountManager=AccountManager(this,library,repository.activeSigner)
-        // 登录后推荐走账号个性化口径（74332 签名 + Cookie），退出回到游客票据。
+        // 登录后推荐与手机榜单使用当前账号，退出回到游客票据。
         repository.feedAccount=accountManager.feedCredentials
         accountManager.onSyncStateChanged=::refreshHistoryActionButtons
         accountManager.onAccountChanged={
             accountButton?.text=accountManager.accountLabel
+            val previousRankAccount=repository.feedAccount
             repository.feedAccount=accountManager.feedCredentials
+            if(previousRankAccount!=repository.feedAccount) resetPhoneRankAccount()
             preloadCloudHistoryCovers()
             // 账号状态变化后，正在展示的记录页立即重建（登录后拉取云端历史、退出后清空云端区）。
             // isLoaded 必须查：recreate()（换主题/缩放）会新建 AccountManager 并可能立刻回调，
@@ -7267,10 +7269,26 @@ class MainActivity: Activity() {
         loadPhoneRecommendations(more=phoneRecommendationFailedMore && phoneRecommendationCursor!=null)
     }
 
-    /** 冷启动先从 SP 恢复最新目录与各子榜展示数据，分页游标只取联网结果。 */
+    /** 账号变化后丢弃旧榜单与分页会话，防止游客或其他账号的数据继续显示。 */
+    private fun resetPhoneRankAccount() {
+        val visible=library.isLoaded && phoneLayout() && screen=="catalog" && phoneTab=="rank" && !phoneDetailCollection
+        if(visible) { cancelWork(); loadingMore=false }
+        phoneRankLoading=false; phoneRankReady=false; phoneRankFailedMore=false
+        phoneMobileRankPages.clear(); phoneMobileRankErrors.clear(); phoneMobileRankLoadedKeys.clear()
+        phoneMobileRankCacheReady=false; phoneRankContents=emptyList()
+        pendingPhoneScrolls.remove("rank")
+        retainedPhoneCatalogs.remove("rank")?.frame?.let(root::removeView)
+        if(visible) {
+            catalog=emptyList(); hasMore=false; rankingPhone=null; phoneScrollY=0
+            renderPhone()
+        }
+    }
+
+    /** 冷启动只恢复游客榜单；账号推荐先联网，不混用之前保存的游客数据。 */
     private fun prepareMobileRankCachePhone() {
         if(phoneMobileRankCacheReady) return
         phoneMobileRankCacheReady=true
+        if(!repository.feedAccount?.cookie.isNullOrBlank()) return
         val pages=library.cachedMobileRanks()
         val latest=pages.firstOrNull() ?: return
         phoneRankContents=latest.contents
@@ -7297,6 +7315,7 @@ class MainActivity: Activity() {
         if(phoneRankLoading || !phoneLayout() || phoneTab!="rank") return
         prepareMobileRankCachePhone()
         val content=phoneRankContent; val board=phoneRankBoard
+        val account=repository.feedAccount
         val key=mobileRankCacheKey(content,board)
         val previous=phoneMobileRankPages[key]
         val cursor=if(more) previous?.cursor ?: return else null
@@ -7306,7 +7325,7 @@ class MainActivity: Activity() {
         phoneMobileRankErrors.remove(key)
         fun applyPage(result: MobileRankPage, finished: Boolean) {
             if(!phoneLayout() || ticket!=generation || screen!="catalog" || phoneTab!="rank" ||
-                phoneRankContent!=activeContent || phoneRankBoard!=activeBoard || phoneDetailCollection) return
+                phoneRankContent!=activeContent || phoneRankBoard!=activeBoard || phoneDetailCollection || repository.feedAccount!=account) return
             // 缓存或旧榜单继续显示到刷新完成，避免首批较短的列表先移除、后补回已有卡片。
             if(!finished && !more && !previous?.items.isNullOrEmpty()) return
             phoneRankLoading=!finished; phoneRankReady=true
@@ -7323,7 +7342,7 @@ class MainActivity: Activity() {
             phoneMobileRankPages[mobileRankCacheKey()]=loaded
             phoneMobileRankErrors.remove(mobileRankCacheKey())
             catalog=items; hasMore=loaded.cursor!=null; rankingPhone=null
-            library.cacheMobileRank(loaded)
+            if(account?.cookie.isNullOrBlank()) library.cacheMobileRank(loaded)
             renderPhone()
         }
         work({
@@ -7337,7 +7356,7 @@ class MainActivity: Activity() {
             applyPage(result,finished=true)
         }, { problem ->
             if(phoneLayout() && ticket==generation && screen=="catalog" && phoneTab=="rank" &&
-                phoneRankContent==activeContent && phoneRankBoard==activeBoard && !phoneDetailCollection) {
+                phoneRankContent==activeContent && phoneRankBoard==activeBoard && !phoneDetailCollection && repository.feedAccount==account) {
                 phoneRankLoading=false
                 phoneMobileRankErrors[mobileRankCacheKey()]=(if(more) "更多榜单加载失败" else "榜单加载失败")+
                     "："+problem.message.orEmpty().lineSequence().firstOrNull().orEmpty().take(120)+"\n点此重试"

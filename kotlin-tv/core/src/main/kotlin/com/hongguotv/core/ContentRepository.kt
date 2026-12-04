@@ -224,7 +224,7 @@ open class ContentRepository(
     /** 未显式传会话时的默认会话，供只取单页的调用方使用。 */
     private val rankDefaultSessions = mutableMapOf<RankBoard, RankSession>()
 
-    /** 登录账号凭据；推荐请求用它走个性化口径，为空保持游客。由界面层在账号变化时注入。 */
+    /** 登录账号凭据；推荐与手机榜单使用同一账号，为空保持游客。由界面层在账号变化时注入。 */
     @Volatile var feedAccount: AccountCredentials? = null
 
     /** 随心看首屏：书城推荐接口，返回卡片、试播集提示和服务端游标；offset>0 时按 tab 翻页口径续拉。 */
@@ -362,9 +362,13 @@ open class ContentRepository(
         return checkNotNull(batch)
     }
 
-    private fun catalogJson(url: String, values: Map<String, String>): JSONObject {
-        val signed = activeSigner.signCatalog(url, values)
-        val raw = text(signed.url, signed)
+    private val accountCatalogHttp by lazy { http.newBuilder().cookieJar(okhttp3.CookieJar.NO_COOKIES).build() }
+
+    private fun catalogJson(url: String, values: Map<String, String>, account: AccountCredentials? = null): JSONObject {
+        val guestSigned = activeSigner.signCatalog(url, values)
+        // 登录 Cookie 必须在游客签名头生成后覆盖；独立 CookieJar 防止旧游客票据再覆盖账号。
+        val signed = if (account == null) guestSigned else guestSigned.copy(headers = guestSigned.headers + ("Cookie" to account.cookie))
+        val raw = text(signed.url, signed, if (account == null) http else accountCatalogHttp)
         val root = runCatching { JSONObject(raw) }.getOrElse { throw IOException("内容接口数据格式异常", it) }
         val code = root.str("code")
         if (code.isNotBlank() && code != "0") throw IOException("内容接口返回错误（code=$code）")
@@ -407,11 +411,23 @@ open class ContentRepository(
     private var mobileRankDirectory: MobileRankPage? = null
     private var mobileRankPlanContext: MobileRankContext? = null
     private val mobileRankContexts = mutableMapOf<String, MobileRankContext>()
-    private val mobileRankSessionUuid = java.util.UUID.randomUUID().toString()
+    private var mobileRankAccount: AccountCredentials? = null
+    private var mobileRankAccountGeneration = 0L
+    private var mobileRankSessionUuid = java.util.UUID.randomUUID().toString()
 
     /** 首屏读取官方 plan，切榜使用 ChangeFilter=2，分页使用 GetMore=1。 */
     @Synchronized
     open fun mobileRanking(contentId: String = "", boardId: String = "", cursor: MobileRankCursor? = null): MobileRankPage {
+        val account = feedAccount?.takeIf { it.cookie.isNotBlank() }
+        if (mobileRankAccount != account) {
+            mobileRankAccount = account
+            mobileRankAccountGeneration++
+            mobileRankDirectory = null
+            mobileRankPlanContext = null
+            mobileRankContexts.clear()
+            mobileRankSessionUuid = java.util.UUID.randomUUID().toString()
+        }
+        require(cursor == null || cursor.context?.accountGeneration == mobileRankAccountGeneration) { "账号已变化，请下拉刷新榜单" }
         require(cursor == null || ((contentId.isBlank() || cursor.contentId == contentId) &&
             (boardId.isBlank() || cursor.boardId == boardId) && cursor.offset > 0 &&
             cursor.seen.size <= 2000 && cursor.context != null)) { "榜单游标已过期，请下拉刷新" }
@@ -426,11 +442,12 @@ open class ContentRepository(
         // 官方每个内容页签持有自己的版本；不能把臻果榜的版本带给其他页签的推荐榜。
         val context = cursor?.context ?: mobileRankContexts[contentEntry?.id ?: content] ?: mobileRankPlanContext
         val needsPlan = cursor == null && (context == null || contentEntry == null || boardEntry == null)
+        val login = if (account == null) "0" else "1"
         val values = if (needsPlan) {
             // 空的额外筛选交由服务端选默认项，响应中的默认值随后随游标透传。
             linkedMapOf("scene" to "10", "from" to "video_ranklist", "bookstore_tab_type" to "26",
                 "offset" to "0", "limit" to "0", "selected_items" to content, "sub_selected_items" to board,
-                "panel_selected_items" to "", "background_selected_items" to "", "user_is_login" to "0")
+                "panel_selected_items" to "", "background_selected_items" to "", "user_is_login" to login)
         } else {
             val activeContext = context ?: throw IOException("榜单游标已过期，请下拉刷新")
             linkedMapOf("cell_id" to activeContext.cellId, "tab_type" to "26",
@@ -439,7 +456,7 @@ open class ContentRepository(
                 "client_template" to "2", "unlimited_selector_change_type" to if (cursor == null) "2" else "1",
                 "panel_selected_items" to (if (cursor == null) boardEntry!!.panelSelectedItems else activeContext.panelSelectedItems),
                 "background_selected_items" to (if (cursor == null) boardEntry!!.backgroundSelectedItems else activeContext.backgroundSelectedItems),
-                "rank_version" to activeContext.rankVersion, "user_is_login" to "0").apply {
+                "rank_version" to activeContext.rankVersion, "user_is_login" to login).apply {
                 if (cursor != null) {
                     this["session_id"] = cursor.sessionId
                     // 官方仅在这些榜单启用已看排除，普通热播、巅峰等榜单保留原始分页顺序。
@@ -453,7 +470,9 @@ open class ContentRepository(
         }
         values["session_uuid"] = mobileRankSessionUuid
         val path = if (needsPlan) "plan/v1/" else "bookmall/cell/change/v1/"
-        val result = MobileDiscoveryParser.rank(catalogJson("$API/reading/bookapi/$path", values), content, board, cursor, directory, context)
+        val parsed = MobileDiscoveryParser.rank(catalogJson("$API/reading/bookapi/$path", values, account), content, board, cursor, directory, context)
+        val scopedContext = parsed.context?.copy(accountGeneration = mobileRankAccountGeneration)
+        val result = parsed.copy(context = scopedContext, cursor = parsed.cursor?.copy(context = scopedContext))
         if (needsPlan) {
             mobileRankPlanContext = result.context
             mobileRankContexts.clear()
