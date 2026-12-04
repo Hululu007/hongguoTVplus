@@ -132,4 +132,48 @@ class MobileRankingTest {
             MobileDiscoveryParser.rank(next(cell("human_peak", "102")), "human", "human_hot_play", first.cursor, first)
         }
     }
+
+    @Test fun `推荐榜明确返回空版本时清除此前月榜的版本`() {
+        val first = MobileDiscoveryParser.rank(plan(cell()), "", "", null)
+        val response = next(cell(id = "102", directory = false))
+        response.getJSONObject("data").put("rank_version", "")
+        val result = MobileDiscoveryParser.rank(response, "human", "human_hot_play", first.cursor, first)
+        assertEquals("", checkNotNull(result.cursor?.context).rankVersion)
+    }
+
+    @Test fun `切换内容类型时榜单版本按页签隔离`() {
+        fun directory(content: String, board: String, version: String): JSONObject {
+            val raw = cell(board)
+            val entries = raw.getJSONObject("cell_selector").getJSONObject("outer_row").getJSONArray("items")
+            entries.getJSONObject(0).put("is_selected", content == "human")
+            entries.put(option("comic_series_rank", content == "comic_series_rank")
+                .put("sub_cell_selector", JSONObject().put("outer_row", JSONObject().put("items", JSONArray()
+                    .put(option("comic_series_hot_rank", true))))))
+            return raw.put("rank_version", version)
+        }
+        var requests = 0
+        val repo = repository { request ->
+            requests++
+            when (requests) {
+                1 -> plan(directory("human", "human_hot_play", ""))
+                2 -> {
+                    assertEquals("human_peak", request.url.queryParameter("sub_selected_items"))
+                    next(directory("human", "human_peak", "月榜版本"))
+                        .also { it.getJSONObject("data").put("rank_version", "月榜版本") }
+                }
+                else -> {
+                    assertEquals("comic_series_rank", request.url.queryParameter("selected_items"))
+                    assertEquals("", request.url.queryParameter("rank_version"))
+                    next(directory("comic_series_rank", "comic_series_hot_rank", ""))
+                        .also { it.getJSONObject("data").put("rank_version", "") }
+                }
+            }
+        }
+        repo.mobileRanking()
+        repo.mobileRanking("human", "human_peak")
+        val comic = repo.mobileRanking("comic_series_rank", "comic_series_hot_rank")
+        assertEquals("comic_series_rank", comic.contentId)
+        assertEquals("", comic.context!!.rankVersion)
+    }
+
 }

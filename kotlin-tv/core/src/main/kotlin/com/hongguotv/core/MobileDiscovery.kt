@@ -102,7 +102,7 @@ internal object MobileDiscoveryParser {
 
     fun rank(
         root: JSONObject, requestedContent: String, requestedBoard: String, previous: MobileRankCursor?,
-        directory: MobileRankPage? = null,
+        directory: MobileRankPage? = null, requestContext: MobileRankContext? = null,
     ): MobileRankPage {
         val planCells = root.optJSONArray("data")?.objects()
         val data = if (planCells != null) root else root.optJSONObject("data")
@@ -124,14 +124,15 @@ internal object MobileDiscoveryParser {
         if (previous != null && (content != previous.contentId || board != previous.boardId)) {
             throw IOException("榜单已切换，请下拉刷新")
         }
-        val oldContext = previous?.context ?: directory?.context
+        val oldContext = previous?.context ?: requestContext ?: directory?.context
         val cellId = cell.str("cell_id").takeUnless { it.isBlank() || it == "0" }
             ?: cell.str("cell_id_str").takeUnless { it.isBlank() || it == "0" }
             ?: oldContext?.cellId.orEmpty()
         if (!idPattern.matches(cellId) || cellId == "0") throw IOException("排行榜会话已失效，请下拉刷新")
         val sameSelection = previous != null && content == previous.contentId && board == previous.boardId
-        val context = MobileRankContext(cellId,
-            data.str("rank_version").ifBlank { cell.str("rank_version") }.ifBlank { oldContext?.rankVersion.orEmpty() },
+        // 官方把空版本视为清除；推荐榜通常不返回版本，不能继承此前的月榜版本。
+        val rankVersion = if (planCells != null) cell.str("rank_version") else data.str("rank_version")
+        val context = MobileRankContext(cellId, rankVersion,
             selectedBoard?.panelSelectedItems ?: (if (sameSelection) oldContext?.panelSelectedItems.orEmpty() else ""),
             selectedBoard?.backgroundSelectedItems ?: (if (sameSelection) oldContext?.backgroundSelectedItems.orEmpty() else ""))
         // 官方每个榜单卡片只取首条作品，并按卡片类型排除人物、推荐模块等内容。

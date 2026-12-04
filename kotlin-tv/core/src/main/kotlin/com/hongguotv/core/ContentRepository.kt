@@ -405,6 +405,8 @@ open class ContentRepository(
 
     /** 手机榜单的联网目录只在本进程复用；动态单元编号与默认筛选均来自官方 plan。 */
     private var mobileRankDirectory: MobileRankPage? = null
+    private var mobileRankPlanContext: MobileRankContext? = null
+    private val mobileRankContexts = mutableMapOf<String, MobileRankContext>()
     private val mobileRankSessionUuid = java.util.UUID.randomUUID().toString()
 
     /** 首屏读取官方 plan，切榜使用 ChangeFilter=2，分页使用 GetMore=1。 */
@@ -421,7 +423,8 @@ open class ContentRepository(
             ?: contentEntry?.boards?.firstOrNull { boardId.isBlank() && it.selected }
             ?: contentEntry?.boards?.firstOrNull().takeIf { boardId.isBlank() }
         val board = cursor?.boardId ?: boardEntry?.id ?: boardId
-        val context = cursor?.context ?: directory?.context
+        // 官方每个内容页签持有自己的版本；不能把臻果榜的版本带给其他页签的推荐榜。
+        val context = cursor?.context ?: mobileRankContexts[contentEntry?.id ?: content] ?: mobileRankPlanContext
         val needsPlan = cursor == null && (context == null || contentEntry == null || boardEntry == null)
         val values = if (needsPlan) {
             // 空的额外筛选交由服务端选默认项，响应中的默认值随后随游标透传。
@@ -450,7 +453,12 @@ open class ContentRepository(
         }
         values["session_uuid"] = mobileRankSessionUuid
         val path = if (needsPlan) "plan/v1/" else "bookmall/cell/change/v1/"
-        val result = MobileDiscoveryParser.rank(catalogJson("$API/reading/bookapi/$path", values), content, board, cursor, directory)
+        val result = MobileDiscoveryParser.rank(catalogJson("$API/reading/bookapi/$path", values), content, board, cursor, directory, context)
+        if (needsPlan) {
+            mobileRankPlanContext = result.context
+            mobileRankContexts.clear()
+        }
+        result.context?.let { mobileRankContexts[result.contentId] = it }
         mobileRankDirectory = result.copy(items = emptyList(), cursor = null)
         return result
     }
