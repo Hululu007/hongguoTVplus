@@ -47,7 +47,8 @@ internal class TvHomePlayback(
     private val advanceCompleted: Boolean = true,
 ) : Closeable {
     data class State(val seriesId: String, val label: String, val showCover: Boolean, val playing: Boolean, val failed: Boolean = false,
-        val episodeIndex: Int = 0, val episodeCount: Int = 0, val ended: Boolean = false, val buffering: Boolean = false)
+        val episodeIndex: Int = 0, val episodeCount: Int = 0, val ended: Boolean = false, val buffering: Boolean = false,
+        val userPaused: Boolean = false)
     private val main = Handler(Looper.getMainLooper())
     private val worker = Executors.newSingleThreadExecutor { action -> Thread(action, "tv-home-playback") }
     private var task: Future<*>? = null
@@ -738,7 +739,7 @@ internal class TvHomePlayback(
     private fun publish(label: String) {
         val id = series?.id ?: return
         val next = State(id, label, (!firstFrame && !coverOff) || failed, active && player?.isPlaying == true, failed,
-            episodeIndex, detail?.episodes?.size ?: 0, ended, player?.playbackState == Player.STATE_BUFFERING)
+            episodeIndex, detail?.episodes?.size ?: 0, ended, player?.playbackState == Player.STATE_BUFFERING, userPaused = userPaused)
         if (next != currentState) { currentState = next; status(next) }
     }
 

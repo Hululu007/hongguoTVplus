@@ -36,8 +36,8 @@ internal class PortraitImmersiveHome(
     private val channelTabs = ArrayList<FeedChannelTab>()
     private val information = PortraitUi.column(activity)
     private val status = PortraitUi.text(activity, "正在准备剧集…", 11f, Color.WHITE)
-    private val title = PortraitUi.text(activity, "", 24f, Color.WHITE)
-    private val metadata = PortraitUi.text(activity, "", 12f, Color.rgb(214, 222, 211))
+    private val title = PortraitUi.text(activity, "", 16f, Color.WHITE)
+    private val metadata = PortraitUi.row(activity)
     private val continueLabel = PortraitUi.text(activity, "继续观看", 14f, Color.WHITE)
     private val paused = ImageView(activity)
     private val message = PortraitUi.text(activity, "正在加载推荐…", 14f, Color.WHITE)
@@ -123,25 +123,24 @@ internal class PortraitImmersiveHome(
         val statusParams = LinearLayout.LayoutParams(-2, -2)
         information.addView(status, statusParams)
         title.setTypeface(null, Typeface.BOLD)
-        title.maxLines = 2
+        title.maxLines = 1
         title.ellipsize = TextUtils.TruncateAt.END
-        title.minimumHeight = dp(44)
+        title.gravity = Gravity.CENTER_VERTICAL
         title.tag = "detail"
         title.contentDescription = "查看剧集详情"
         title.isFocusable = true
         title.setOnClickListener(this)
         val chevron = activity.getDrawable(R.drawable.ic_chevron_right)
         chevron?.setTint(Color.WHITE)
-        chevron?.setBounds(0, 0, dp(16), dp(16))
+        chevron?.setBounds(0, 0, dp(8), dp(16))
         title.setCompoundDrawables(null, null, chevron, null)
-        title.compoundDrawablePadding = dp(8)
+        title.compoundDrawablePadding = dp(4)
         val titleParams = LinearLayout.LayoutParams(-2, -2)
         titleParams.topMargin = dp(8)
         information.addView(title, titleParams)
-        metadata.maxLines = 1
-        metadata.ellipsize = TextUtils.TruncateAt.END
+        metadata.visibility = View.GONE
         val metadataParams = LinearLayout.LayoutParams(-1, -2)
-        metadataParams.topMargin = dp(3)
+        metadataParams.topMargin = dp(8)
         information.addView(metadata, metadataParams)
         val actions = PortraitUi.row(activity)
         val watch = PortraitUi.row(activity)
@@ -361,7 +360,7 @@ internal class PortraitImmersiveHome(
             previewState = null
             status.text = "正在准备剧集…"
             title.text = series.title
-            metadata.text = series.badge
+            updateMetadata(series)
             continueLabel.text = "继续观看"
             progress.progress = 0
             paused.visibility = View.GONE
@@ -369,6 +368,7 @@ internal class PortraitImmersiveHome(
         playback.select(series)
         attachPlayer()
         playback.setActive(active && isShown && isAttachedToWindow)
+        updatePausedButton()
         // 官方 z → m2 由真实选页触发预加载；同一项的数据更新不会自动补空页或重复页。
         if (loadMore && active && pager.currentItem >= items.size - 4 && activity.recommendationHasMorePhone) {
             activity.loadMorePhone()
@@ -404,12 +404,50 @@ internal class PortraitImmersiveHome(
         val series = items.getOrNull(pager.currentItem)
         if (series != null) {
             title.text = series.title
-            val count = if (state.episodeCount > 0) "全${state.episodeCount}集" else series.badge
-            metadata.text = if (series.tags.isBlank()) count else "${series.tags}  ·  $count"
+            updateMetadata(series, state.episodeCount)
         }
         val next = if (state.ended && number < state.episodeCount) number + 1 else number
         continueLabel.text = "继续观看 · 第${next}集"
-        paused.visibility = if (!state.showCover && !state.playing && !state.buffering && !state.ended && !state.failed) View.VISIBLE else View.GONE
+        updatePausedButton()
+    }
+
+    /** 参照官方推荐流：题材用独立圆角标签，总集数单独显示。 */
+    private fun updateMetadata(series: Series, episodeCount: Int = 0) {
+        val labels = series.tags.split('·', '、', '，', ',', '|', '｜')
+            .map(String::trim).filter(String::isNotEmpty).distinct().take(3)
+        val count = if (episodeCount > 0) "全${episodeCount}集" else series.badge
+        val content = labels to count
+        if (metadata.tag == content) return
+        metadata.tag = content
+        metadata.removeAllViews()
+        for (label in labels) {
+            val chip = PortraitUi.text(activity, label, 12f, Color.WHITE)
+            chip.maxLines = 1
+            chip.ellipsize = TextUtils.TruncateAt.END
+            chip.setPadding(dp(6), dp(2), dp(6), dp(2))
+            chip.background = PortraitStyle.shape(activity, Color.argb(51, 255, 255, 255), 4)
+            val params = LinearLayout.LayoutParams(-2, -2)
+            if (metadata.childCount > 0) params.marginStart = dp(6)
+            metadata.addView(chip, params)
+        }
+        if (count.isNotBlank()) {
+            val countLabel = PortraitUi.text(activity, count, 12f, Color.argb(179, 255, 255, 255))
+            countLabel.maxLines = 1
+            countLabel.ellipsize = TextUtils.TruncateAt.END
+            val params = LinearLayout.LayoutParams(-2, -2)
+            if (metadata.childCount > 0) params.marginStart = dp(8)
+            metadata.addView(countLabel, params)
+        }
+        metadata.visibility = if (metadata.childCount > 0) View.VISIBLE else View.GONE
+    }
+
+    /** 切页临时停播不显示按钮，只在页面静止且确实暂停时显示。 */
+    private fun updatePausedButton() {
+        val state = previewState
+        val show = active && pager.scrollState == ViewPager2.SCROLL_STATE_IDLE &&
+            state?.userPaused == true && !state.showCover && !state.playing &&
+            !state.buffering && !state.ended && !state.failed
+        paused.visibility = if (show) View.VISIBLE else View.GONE
     }
 
     private fun selectTab(tab: String) {
@@ -445,6 +483,7 @@ internal class PortraitImmersiveHome(
         updateHeader(headerRefreshing)
         removeCallbacks(this)
         playback.setActive(next && isShown && isAttachedToWindow && pager.scrollState == ViewPager2.SCROLL_STATE_IDLE && items.isNotEmpty())
+        updatePausedButton()
         if (next) {
             postDelayed(this, 500)
             showSwipeHint()
@@ -589,7 +628,10 @@ internal class PortraitImmersiveHome(
         override fun onPageScrollStateChanged(state: Int) {
             if (state == ViewPager2.SCROLL_STATE_DRAGGING) pageDragged = true
             if (state == ViewPager2.SCROLL_STATE_IDLE) selectCurrentPage()
-            else playback.setActive(false)
+            else {
+                paused.visibility = View.GONE
+                playback.setActive(false)
+            }
         }
 
         override fun onPageSelected(position: Int) {
