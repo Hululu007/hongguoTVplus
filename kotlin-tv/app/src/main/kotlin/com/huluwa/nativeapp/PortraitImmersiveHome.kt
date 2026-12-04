@@ -188,7 +188,7 @@ internal class PortraitImmersiveHome(
         val labelParams = LinearLayout.LayoutParams(-2, -2)
         labelParams.leftMargin = dp(6)
         watch.addView(continueLabel, labelParams)
-        actions.addView(watch, LinearLayout.LayoutParams(0, dp(40), 1f))
+        actions.addView(watch, LinearLayout.LayoutParams(0, dp(36), 1f))
         favoriteButton.setPadding(dp(10), dp(10), dp(10), dp(10))
         favoriteButton.background = PortraitStyle.selectable(activity, Color.TRANSPARENT, 22)
         favoriteButton.tag = "favorite"
