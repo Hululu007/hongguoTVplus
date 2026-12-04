@@ -380,11 +380,12 @@ internal class PortraitImmersiveHome(
     }
 
     private fun selectCurrentPage() {
-        if (closed || pager.scrollState == ViewPager2.SCROLL_STATE_DRAGGING) return
+        if (closed || !isAttachedToWindow || pager.scrollState == ViewPager2.SCROLL_STATE_DRAGGING) return
         val series = items.getOrNull(pager.currentItem) ?: return
         val settled = pager.scrollState == ViewPager2.SCROLL_STATE_IDLE
         val loadMore = settled && (settledId != series.id || pageDragged)
         if (settled) {
+            renderPosition = pager.currentItem.toFloat()
             settledId = series.id
             pageDragged = false
             viewedSeriesIds.add(series.id)
@@ -622,6 +623,20 @@ internal class PortraitImmersiveHome(
         swipeHint.visibility = View.GONE
     }
 
+    override fun onAttachedToWindow() {
+        super.onAttachedToWindow()
+        // 从详情返回刷剧页时，已有条目不会重新绑定，主动恢复封面和播放输出。
+        post {
+            if (closed || !isAttachedToWindow) return@post
+            val list = recycler()
+            for (index in 0 until list.childCount) {
+                val holder = list.getChildViewHolder(list.getChildAt(index)) as? FeedHolder ?: continue
+                holder.page.restoreCover()
+            }
+            selectCurrentPage()
+        }
+    }
+
     override fun onDetachedFromWindow() {
         setActive(false)
         playback.releaseDecoder()
@@ -796,6 +811,7 @@ internal class PortraitImmersiveHome(
         }
 
         override fun onViewAttachedToWindow(holder: FeedHolder) {
+            holder.page.restoreCover()
             attachPlayers()
         }
 
@@ -808,6 +824,7 @@ internal class PortraitImmersiveHome(
 
     private inner class FeedPage : FrameLayout(activity) {
         val cover = ImageView(activity)
+        private var series: Series? = null
         var seriesId = ""
             private set
 
@@ -821,10 +838,16 @@ internal class PortraitImmersiveHome(
         }
 
         fun bind(series: Series) {
+            this.series = series
             seriesId = series.id
-            activity.updatePhoneCover(cover, series.cover)
-            updateCover()
+            restoreCover()
             contentDescription = "${series.title}，轻点暂停或继续，上下滑动切换短剧"
+        }
+
+        fun restoreCover() {
+            val current = series ?: return
+            activity.updatePhoneCover(cover, current.cover)
+            updateCover()
         }
 
         fun updateCover() {

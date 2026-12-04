@@ -364,17 +364,21 @@ internal class TvHomePlayback(
     fun releaseDecoder() {
         if (closed) return
         setActive(false)
-        checkpoint()
+        // 页面离开时精确保留当前位置，首秒内进入详情也能从原处恢复。
+        checkpoint(force = true)
         releaseStandby()
         dropNextEpisode()
         clearStream()
         for (prepared in pool.values) releasePrepared(prepared)
         pool.clear()
         attempted.clear(); prefetchFailures.clear()
+        surface.setKeepContentOnPlayerReset(false)
         surface.player = null
         preloadManager?.release(); preloadManager = null; sharedPlayerBuilder = null
         preloadThrottled = false; preloadBufferReady = false
         player?.release(); player = null
+        // 旧纹理随页面移除已失效，恢复时使用新的输出视图重新接收首帧。
+        surface = createSurface()
         firstFrame = false
         publish(if (ended) "本集已播完" else "播放已暂停")
     }
@@ -1019,13 +1023,13 @@ internal class TvHomePlayback(
         if (next != currentState) { currentState = next; status(next) }
     }
 
-    private fun checkpoint(completed: Boolean = ended) {
+    private fun checkpoint(completed: Boolean = ended, force: Boolean = false) {
         val data = detail ?: return
         val p = player ?: return
         if (!firstFrame || episodeId.isBlank() || p.currentMediaItem?.mediaId != episodeId || failed) return
         val duration = p.duration.coerceAtLeast(0)
         val position = if (completed && duration > 0) duration else p.currentPosition.coerceAtLeast(0)
-        if (position < 1_000 && !completed) return
+        if (position < 1_000 && !completed && !force) return
         pendingEpisode = episodeIndex to position
         previewProgress.remove(data.series.id)
         previewProgress[data.series.id] = WatchProgress(data.series, episodeId, episodeIndex, position, duration, completed, System.currentTimeMillis())
