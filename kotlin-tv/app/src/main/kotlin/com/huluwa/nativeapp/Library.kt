@@ -44,7 +44,6 @@ class Library(context: Context) {
     private val homes = mutableMapOf<ContentType, CatalogPage>()
     private val homeSavedAt = mutableMapOf<ContentType, Long>()
     private var recommendationCache: CatalogPage? = null
-    private var recommendationSavedAt = 0L
     private val tvHomes = mutableMapOf<String, CatalogPage>()
     private val tvHomeSavedAt = mutableMapOf<String, Long>()
     private val phoneRanks = mutableMapOf<RankBoard, CatalogPage>()
@@ -62,7 +61,7 @@ class Library(context: Context) {
     private data class DiskCaches(
         val homes: Map<ContentType, CatalogPage>, val homeStamps: Map<ContentType, Long>,
         val ranks: Map<RankBoard, CatalogPage>, val rankStamps: Map<RankBoard, Long>,
-        val recommendations: CatalogPage?, val recommendationStamp: Long,
+        val recommendations: CatalogPage?,
         val tvHomes: Map<String, CatalogPage>, val tvHomeStamps: Map<String, Long>,
         val phoneRanks: Map<RankBoard, CatalogPage>, val phoneRankStamps: Map<RankBoard, Long>,
         val newReleases: Map<String, CachedNewReleases>,
@@ -126,7 +125,7 @@ class Library(context: Context) {
                     }
                 }
                 val recommendationRaw = homePrefs.getString(RECOMMENDATION_CACHE_KEY, null).orEmpty()
-                val recommendations = CatalogSnapshot.decode(recommendationRaw, now, maxItems = PHONE_CACHE_ITEMS)
+                val recommendations = CatalogSnapshot.decode(recommendationRaw, now, maxItems = PHONE_CACHE_ITEMS, maxAgeMillis = Long.MAX_VALUE)
                 val tvHomeCached = mutableMapOf<String, CatalogPage>()
                 val tvHomeStamps = mutableMapOf<String, Long>()
                 homePrefs.all.filterKeys { it.startsWith(TV_HOME_CACHE_PREFIX) }.forEach { (key, value) ->
@@ -139,7 +138,6 @@ class Library(context: Context) {
                         }
                     }
                 }
-                val recommendationStamp = if (recommendations != null) org.json.JSONObject(recommendationRaw).getLong("savedAt") else 0L
                 val phoneRankCached = mutableMapOf<RankBoard, CatalogPage>()
                 val phoneRankStamps = mutableMapOf<RankBoard, Long>()
                 RankBoard.entries.forEach { board ->
@@ -192,7 +190,7 @@ class Library(context: Context) {
                 if (staleRatingKeys.isNotEmpty()) {
                     homePrefs.edit().also { edit -> staleRatingKeys.forEach(edit::remove) }.commit()
                 }
-                Pair(loaded, DiskCaches(cached, stamps, rankCached, rankStamps, recommendations, recommendationStamp,
+                Pair(loaded, DiskCaches(cached, stamps, rankCached, rankStamps, recommendations,
                     tvHomeCached, tvHomeStamps, phoneRankCached, phoneRankStamps, newReleases, mobileRanks, hotSearch, seasons, ratings))
             }
             main.post {
@@ -204,7 +202,7 @@ class Library(context: Context) {
                     index = loaded
                     homes.putAll(boot.homes); homeSavedAt.putAll(boot.homeStamps)
                     ranks.putAll(boot.ranks); rankSavedAt.putAll(boot.rankStamps)
-                    recommendationCache = boot.recommendations; recommendationSavedAt = boot.recommendationStamp
+                    recommendationCache = boot.recommendations
                     tvHomes.putAll(boot.tvHomes); tvHomeSavedAt.putAll(boot.tvHomeStamps)
                     phoneRanks.putAll(boot.phoneRanks); phoneRankSavedAt.putAll(boot.phoneRankStamps)
                     newReleaseCaches.putAll(boot.newReleases)
@@ -317,18 +315,16 @@ class Library(context: Context) {
         homeWrites.submit(mapOf("home-${type.storedValue}" to { CatalogSnapshot.encode(retained, hasMore, now) }))
     }
 
-    /** 手机推荐缓存只保存卡片；每次冷启动重新请求首屏获取当前设备的分页会话。 */
+    /** 手机推荐缓存用于冷启动展示；有缓存时等待用户主动刷新，分页会话不落盘。 */
     fun cachedRecommendations(): List<Series> {
         state()
-        val age = System.currentTimeMillis() - recommendationSavedAt
-        return recommendationCache?.items?.takeIf { age in 0..7 * 24 * 60 * 60 * 1000L }.orEmpty()
+        return recommendationCache?.items.orEmpty()
     }
     fun cacheRecommendations(items: List<Series>) {
         state()
         val now = System.currentTimeMillis()
         val retained = phoneCacheItems(items)
         recommendationCache = CatalogPage(retained, true)
-        recommendationSavedAt = now
         homeWrites.submit(mapOf(RECOMMENDATION_CACHE_KEY to { CatalogSnapshot.encode(retained, true, now, maxItems = PHONE_CACHE_ITEMS) }))
     }
 

@@ -53,7 +53,10 @@ class PortraitPages(
     fun home(page: PortraitListPage): (Boolean) -> Unit {
         val body=column(); page.addBlock(body)
         val header = row()
-        header.addView(listPageTitle(page, "推荐"), lp(0, -2).apply { weight = 1f })
+        header.addView(listPageTitle(page, "首页"), lp(-2, -2))
+        val spacer = lp(0, 1)
+        spacer.weight = 1f
+        header.addView(View(activity), spacer)
         header.addView(ImageView(activity).apply {
             setImageResource(R.drawable.ic_search)
             setColorFilter(PortraitStyle.text)

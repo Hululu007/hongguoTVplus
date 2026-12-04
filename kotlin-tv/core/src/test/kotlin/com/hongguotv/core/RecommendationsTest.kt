@@ -1,0 +1,249 @@
+// SPDX-License-Identifier: GPL-3.0-only
+package com.hongguotv.core
+
+import okhttp3.Interceptor
+import okhttp3.OkHttpClient
+import okhttp3.Protocol
+import okhttp3.Request
+import okhttp3.Response
+import okhttp3.ResponseBody.Companion.toResponseBody
+import org.json.JSONArray
+import org.json.JSONObject
+import org.junit.Assert.*
+import org.junit.Test
+import org.junit.function.ThrowingRunnable
+import java.util.ArrayDeque
+
+class RecommendationsTest {
+    @Test
+    fun channelsRequestTheirOwnTabAndRetainTheServerContext() {
+        for (channel in HomeFeedChannel.entries) {
+            val endpoint = RecommendationEndpoint(recommendationTabs())
+            val page = recommendationRepository(endpoint).recommendations(channel = channel)
+            val request = endpoint.requests.single()
+            assertEquals("/reading/bookapi/bookmall/tab/v", request.url.encodedPath)
+            assertEquals(channel.tabType.toString(), request.url.queryParameter("tab_type"))
+            assertEquals("3", request.url.queryParameter("client_req_type"))
+            assertEquals("${channel.tabType}01", page.items.single().id)
+            assertEquals(channel, page.cursor?.channel)
+            assertEquals(0L, page.cursor?.offset)
+            assertEquals(12L, page.cursor?.tabOffset)
+            assertEquals("1234", page.cursor?.planId)
+            assertEquals("feed-version", page.cursor?.versionTag)
+        }
+    }
+
+    @Test
+    fun bottomHomeRefreshUsesCellChangeAndResetsOffsetAndRequestSession() {
+        val endpoint = RecommendationEndpoint(recommendationNext(true, 4))
+        val cursor = RecommendationCursor("900", "old-session", "100", "2", 20,
+            HomeFeedChannel.HUMAN, "1234", "feed-version")
+        val page = recommendationRepository(endpoint).recommendations(cursor, refresh = true,
+            filterIds = setOf("3901"), channel = HomeFeedChannel.HUMAN, bottomTabRefresh = true)
+        val request = endpoint.requests.single()
+        assertEquals("/reading/bookapi/bookmall/cell/change/v", request.url.encodedPath)
+        assertEquals("39", request.url.queryParameter("tab_type"))
+        assertEquals("1", request.url.queryParameter("client_req_type"))
+        assertEquals("0", request.url.queryParameter("offset"))
+        assertEquals("", request.url.queryParameter("session_id"))
+        assertEquals("1234", request.url.queryParameter("plan_id"))
+        assertEquals("feed-version", request.url.queryParameter("version_tag"))
+        assertEquals("3901", request.url.queryParameter("filter_ids"))
+        val action = JSONObject(request.url.queryParameter("refresh_action_info")!!)
+        assertEquals(2, action.getInt("refresh_type"))
+        assertEquals(4L, page.cursor?.offset)
+        assertEquals("new-session", page.cursor?.sessionId)
+        assertEquals(HomeFeedChannel.HUMAN, page.cursor?.channel)
+    }
+
+    @Test
+    fun normalContinuationKeepsItsSessionOffsetAndChannel() {
+        val endpoint = RecommendationEndpoint(recommendationNext(true, 24))
+        val cursor = RecommendationCursor("900", "old-session", "100", "2", 20,
+            HomeFeedChannel.HUMAN, "1234", "feed-version")
+        val page = recommendationRepository(endpoint).recommendations(cursor, channel = HomeFeedChannel.HUMAN)
+        val request = endpoint.requests.single()
+        assertEquals("2", request.url.queryParameter("client_req_type"))
+        assertEquals("20", request.url.queryParameter("offset"))
+        assertEquals("old-session", request.url.queryParameter("session_id"))
+        assertNull(request.url.queryParameter("refresh_action_info"))
+        assertNull(request.url.queryParameter("limit"))
+        assertNull(request.url.queryParameter("show_type"))
+        assertEquals(24L, page.cursor?.offset)
+        assertEquals("1234", page.cursor?.planId)
+    }
+
+    @Test
+    fun lastPageRetainsTheContextNeededForBottomHomeRefresh() {
+        val previous = RecommendationCursor("900", "old-session", "100", channel = HomeFeedChannel.COMIC)
+        val page = RecommendationParser.next(recommendationNext(false, 0), previous)
+        assertNull(page.cursor)
+        assertEquals(HomeFeedChannel.COMIC, page.context?.channel)
+        assertEquals("900", page.context?.cellId)
+    }
+
+    @Test
+    fun posterPullRefreshKeepsTheExistingRequestType() {
+        val endpoint = RecommendationEndpoint(recommendationTabs())
+        recommendationRepository(endpoint).recommendations(refresh = true)
+        val request = endpoint.requests.single()
+        assertEquals("/reading/bookapi/bookmall/tab/v", request.url.encodedPath)
+        assertEquals("16", request.url.queryParameter("tab_type"))
+        assertEquals("1026", request.url.queryParameter("client_req_type"))
+    }
+
+    @Test
+    fun loggedInFeedUsesTheCurrentAccountCookie() {
+        val endpoint = RecommendationEndpoint(recommendationTabs())
+        val repository = recommendationRepository(endpoint)
+        repository.feedAccount = AccountCredentials("sessionid=fixture-account")
+        repository.recommendations(channel = HomeFeedChannel.COMIC)
+        assertEquals("1", endpoint.requests.single().url.queryParameter("user_is_login"))
+        assertEquals("sessionid=fixture-account", endpoint.requests.single().header("Cookie"))
+    }
+
+    @Test
+    fun blankResponseSessionClearsThePreviousSession() {
+        val previous = RecommendationCursor("900", "old-session", "407", offset = 20L)
+        val response = recommendationNext(true, 20)
+        response.getJSONObject("data").put("session_id", "")
+        val page = RecommendationParser.next(response, previous)
+        assertNotNull(page.cursor)
+        assertEquals("", page.cursor?.sessionId)
+        assertEquals(20L, page.cursor?.offset)
+    }
+
+    @Test
+    fun anEmptyResponseDoesNotTriggerHiddenExtraRequests() {
+        val response = recommendationNext(true, 24)
+        response.getJSONObject("data").getJSONObject("cell_view").remove("video_data")
+        val endpoint = RecommendationEndpoint(response)
+        val previous = RecommendationCursor("900", "session", "407", offset = 20L)
+        val page = recommendationRepository(endpoint).recommendations(previous)
+        assertTrue(page.items.isEmpty())
+        assertEquals(1, endpoint.requests.size)
+        assertEquals(24L, page.cursor?.offset)
+    }
+
+    @Test
+    fun anEmptyFirstPageIsDeliveredWithItsContinuation() {
+        val response = recommendationTabs()
+        val tabs = response.getJSONObject("data").getJSONArray("tab_item")
+        for (index in 0 until tabs.length()) {
+            tabs.getJSONObject(index).getJSONArray("cell_data").getJSONObject(0)
+                .put("show_type", 407).remove("video_data")
+        }
+        val endpoint = RecommendationEndpoint(response)
+        val page = recommendationRepository(endpoint).recommendations()
+        assertTrue(page.items.isEmpty())
+        assertNotNull(page.cursor)
+        assertEquals(1, endpoint.requests.size)
+    }
+
+    @Test
+    fun aBlankSessionIsAllowedOnTheNextRequest() {
+        val endpoint = RecommendationEndpoint(recommendationNext(true, 24))
+        val previous = RecommendationCursor("900", "", "407", offset = 20L)
+        recommendationRepository(endpoint).recommendations(previous)
+        assertEquals("", endpoint.requests.single().url.queryParameter("session_id"))
+    }
+
+    @Test
+    fun nonInfiniteResponsesContinueThroughTheTabEndpoint() {
+        val first = recommendationTabs()
+        val last = recommendationTabs()
+        val firstTabs = first.getJSONObject("data").getJSONArray("tab_item")
+        val lastTabs = last.getJSONObject("data").getJSONArray("tab_item")
+        for (index in 0 until firstTabs.length()) {
+            firstTabs.getJSONObject(index).put("bottom_unlimited", false)
+            lastTabs.getJSONObject(index).put("bottom_unlimited", false).put("has_more", false)
+                .put("next_offset", 24)
+        }
+        val endpoint = RecommendationEndpoint(first, last)
+        val repository = recommendationRepository(endpoint)
+        val firstPage = repository.recommendations()
+        val lastPage = repository.recommendations(firstPage.cursor)
+        assertEquals(2, endpoint.requests.size)
+        val request = endpoint.requests[1]
+        assertEquals("/reading/bookapi/bookmall/tab/v", request.url.encodedPath)
+        assertEquals("2", request.url.queryParameter("client_req_type"))
+        assertEquals("12", request.url.queryParameter("offset"))
+        assertEquals("first-session", request.url.queryParameter("session_id"))
+        assertNull(lastPage.cursor)
+        assertEquals(24L, lastPage.context?.tabOffset)
+    }
+
+    @Test
+    fun serverTabVersionAndRankMetadataRoundTripOnCellChange() {
+        val endpoint = RecommendationEndpoint(recommendationTabs(), recommendationNext(true, 24))
+        val repository = recommendationRepository(endpoint)
+        val page = repository.recommendations()
+        repository.recommendations(page.cursor)
+        val request = endpoint.requests[1]
+        assertEquals("tab-version", request.url.queryParameter("tab_version"))
+        assertEquals(2, JSONObject(request.url.queryParameter("nps_insert_rank_json")!!).getInt("4"))
+        assertEquals("7", request.url.queryParameter("client_template"))
+        assertEquals("0", request.url.queryParameter("offset"))
+    }
+
+    @Test
+    fun aCursorCannotBeUsedForAnotherChannel() {
+        val endpoint = RecommendationEndpoint()
+        val repository = recommendationRepository(endpoint)
+        val cursor = RecommendationCursor("900", "session", "100", channel = HomeFeedChannel.COMIC)
+        assertThrows(IllegalArgumentException::class.java, WrongRecommendationChannel(repository, cursor))
+        assertTrue(endpoint.requests.isEmpty())
+    }
+}
+
+private class WrongRecommendationChannel(
+    private val repository: ContentRepository,
+    private val cursor: RecommendationCursor,
+) : ThrowingRunnable {
+    override fun run() {
+        repository.recommendations(cursor, channel = HomeFeedChannel.HUMAN)
+    }
+}
+
+private class RecommendationEndpoint(vararg bodies: JSONObject) : Interceptor {
+    val requests = ArrayList<Request>()
+    private val responses = ArrayDeque<String>()
+
+    init {
+        for (body in bodies) responses.addLast(body.toString())
+    }
+
+    override fun intercept(chain: Interceptor.Chain): Response {
+        val request = chain.request()
+        requests.add(request)
+        return Response.Builder().request(request).protocol(Protocol.HTTP_1_1).code(200).message("OK")
+            .body(responses.removeFirst().toResponseBody()).build()
+    }
+}
+
+private fun recommendationRepository(endpoint: RecommendationEndpoint): ContentRepository {
+    return ContentRepository(http = OkHttpClient.Builder().addInterceptor(endpoint).build(), signer = FakeSigner())
+}
+
+private fun recommendationTabs(): JSONObject {
+    val tabs = JSONArray()
+    for (channel in HomeFeedChannel.entries) {
+        tabs.put(JSONObject().put("tab_type", channel.tabType).put("session_id", "first-session")
+            .put("bookstore_id", "1234").put("version_tag", "feed-version").put("next_offset", 12)
+            .put("client_template", 7).put("bottom_unlimited", true).put("has_more", true)
+            .put("tab_version", "tab-version").put("nps_insert_rank", JSONObject().put("4", 2))
+            .put("cell_data", JSONArray().put(recommendationCell("${channel.tabType}01"))))
+    }
+    return JSONObject().put("code", 0).put("data", JSONObject().put("tab_item", tabs))
+}
+
+private fun recommendationNext(hasMore: Boolean, offset: Int): JSONObject {
+    return JSONObject().put("code", 0).put("data", JSONObject().put("cell_view", recommendationCell("3902"))
+        .put("next_offset", offset).put("session_id", "new-session").put("has_more", hasMore))
+}
+
+private fun recommendationCell(id: String): JSONObject {
+    return JSONObject().put("cell_id_str", "900").put("show_type", 100)
+        .put("video_data", JSONObject().put("video_detail", JSONObject()
+            .put("series_id", id).put("series_title", "频道测试剧集").put("episode_cnt", 10)))
+}

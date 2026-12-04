@@ -96,9 +96,9 @@ object PortraitStyle {
         shape(context, Color.WHITE, 28),
     )
 
-    fun selectable(context: Context, color: Int, radius: Int = 10) = RippleDrawable(
+    fun selectable(context: Context, color: Int, radius: Int = 10, border: Int = Color.TRANSPARENT) = RippleDrawable(
         ColorStateList.valueOf(ripple),
-        shape(context, color, radius),
+        shape(context, color, radius, border),
         shape(context, Color.WHITE, radius),
     )
 }

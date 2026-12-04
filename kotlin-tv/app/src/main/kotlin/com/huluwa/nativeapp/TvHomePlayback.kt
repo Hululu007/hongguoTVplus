@@ -43,8 +43,11 @@ internal class TvHomePlayback(
     private val screenOn: (Boolean) -> Unit,
     /** 换剧预取候选：当前焦点之后的（剧、首集提示、集数），由首页 feed 提供。 */
     private val upcoming: () -> List<Triple<Series,String?,Int>> = { emptyList() },
+    /** 刷剧找回已看首集时重播该集，电视端保留既有的完播续集策略。 */
+    private val advanceCompleted: Boolean = true,
 ) : Closeable {
-    data class State(val seriesId: String, val label: String, val showCover: Boolean, val playing: Boolean, val failed: Boolean = false)
+    data class State(val seriesId: String, val label: String, val showCover: Boolean, val playing: Boolean, val failed: Boolean = false,
+        val episodeIndex: Int = 0, val episodeCount: Int = 0, val ended: Boolean = false, val buffering: Boolean = false)
     private val main = Handler(Looper.getMainLooper())
     private val worker = Executors.newSingleThreadExecutor { action -> Thread(action, "tv-home-playback") }
     private var task: Future<*>? = null
@@ -281,6 +284,33 @@ internal class TvHomePlayback(
         return TrialHandoff(episodeId, current, quality(), android.os.SystemClock.elapsedRealtime(), p.currentPosition)
     }
 
+    /** 手机刷剧进入完整播放器时读取当前位置，暂停和播完状态也保留。 */
+    fun currentProgress(id: String): WatchProgress? {
+        val data = detail ?: return null
+        val current = player ?: return previewProgress[id]
+        if (data.series.id != id || episodeId.isBlank() || failed) return null
+        val duration = current.duration.coerceAtLeast(0)
+        val position = if (ended && duration > 0) duration else current.currentPosition.coerceAtLeast(0)
+        return WatchProgress(data.series, episodeId, episodeIndex, position, duration, ended, System.currentTimeMillis())
+    }
+
+    /** 手机离开刷剧画面时交还解码器，试播位置留在本次会话中。 */
+    fun releaseDecoder() {
+        if (closed) return
+        setActive(false)
+        checkpoint()
+        dropNextEpisode()
+        clearStream()
+        for (prepared in pool.values) releasePrepared(prepared)
+        pool.clear()
+        attempted.clear(); prefetchFailures.clear()
+        surface.player = null
+        preloadManager?.release(); preloadManager = null
+        player?.release(); player = null
+        firstFrame = false; coverOff = false
+        publish(if (ended) "本集已播完" else "播放已暂停")
+    }
+
     private fun schedule(delay: Long = 60) {
         cancelLoad()
         if (closed || !active || userPaused || series == null) return
@@ -308,7 +338,7 @@ internal class TvHomePlayback(
                     if (data.episodes.isEmpty()) throw java.io.IOException("暂无可播放剧集")
                     val savedIndex = remembered?.let { data.episodes.indexOf(it.episodeId) } ?: -1
                     val index = explicit?.first?.coerceIn(0, data.episodes.lastIndex)
-                        ?: if (savedIndex >= 0) (savedIndex + if (remembered?.completed == true) 1 else 0).coerceAtMost(data.episodes.lastIndex) else 0
+                        ?: if (savedIndex >= 0) (savedIndex + if (remembered?.completed == true && advanceCompleted) 1 else 0).coerceAtMost(data.episodes.lastIndex) else 0
                     val position = explicit?.second ?: if (savedIndex == index && remembered?.completed != true) remembered?.position ?: 0L else 0L
                     val id = data.episodes[index]
                     val activeRepo = repository()
@@ -707,7 +737,8 @@ internal class TvHomePlayback(
     private fun episodeLabel() = "第 ${episodeIndex + 1} 集 / 共 ${detail?.episodes?.size ?: 1} 集"
     private fun publish(label: String) {
         val id = series?.id ?: return
-        val next = State(id, label, (!firstFrame && !coverOff) || failed, active && player?.isPlaying == true, failed)
+        val next = State(id, label, (!firstFrame && !coverOff) || failed, active && player?.isPlaying == true, failed,
+            episodeIndex, detail?.episodes?.size ?: 0, ended, player?.playbackState == Player.STATE_BUFFERING)
         if (next != currentState) { currentState = next; status(next) }
     }
 

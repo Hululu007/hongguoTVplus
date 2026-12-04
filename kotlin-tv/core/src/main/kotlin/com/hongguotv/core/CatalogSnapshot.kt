@@ -15,27 +15,29 @@ object CatalogSnapshot {
             .put("totalPages",r.totalPages).put("updatedText",r.updatedText)
             .put("positions",JSONObject(r.positions.mapValues { (_,p) -> JSONObject().put("rank",p.rank ?: 0).put("heat",p.heat) }))) } }
         .toString()
-    fun decode(value: String,now: Long,maxItems: Int=30): CatalogPage? = runCatching {
-        val limit=maxItems.coerceIn(1,120)
-        require(value.length<=200_000L*limit/30)
-        val o=JSONObject(value); require(now-o.getLong("savedAt") in 0..MAX_AGE)
-        val rows=o.getJSONArray("items"); require(rows.length() in 0..limit)
-        val items=(0 until rows.length()).map { Series.fromJson(rows.getJSONObject(it)) }
-        require(items.all { it.id.matches(Regex("[0-9]{1,30}")) && it.title.isNotBlank() })
-        // 旧首页缓存没有 ranking 字段则保持 null，按普通片库渲染
-        val ranking=o.optJSONObject("ranking")?.let { r ->
-            // positions 字段存在但类型不对说明结构被篡改，整体拒绝
-            val positions=r.getJSONObject("positions")
-            require(positions.length() in 0..maxOf(60,limit))
-            val parsed=linkedMapOf<String,RankPosition>()
-            val ids=positions.keys()
-            while(ids.hasNext()) {
-                val id=ids.next(); val p=positions.getJSONObject(id)
-                require(id.matches(Regex("[0-9]{1,30}")))
-                parsed[id]=RankPosition(p.optInt("rank").takeIf { it>0 },p.optString("heat"))
+    fun decode(value: String,now: Long,maxItems: Int=30,maxAgeMillis: Long=MAX_AGE): CatalogPage? {
+        return runCatching {
+            val limit=maxItems.coerceIn(1,120)
+            require(value.length<=200_000L*limit/30)
+            val o=JSONObject(value); require(now-o.getLong("savedAt") in 0..maxAgeMillis)
+            val rows=o.getJSONArray("items"); require(rows.length() in 0..limit)
+            val items=(0 until rows.length()).map { Series.fromJson(rows.getJSONObject(it)) }
+            require(items.all { it.id.matches(Regex("[0-9]{1,30}")) && it.title.isNotBlank() })
+            // 旧首页缓存没有 ranking 字段则保持 null，按普通片库渲染
+            val ranking=o.optJSONObject("ranking")?.let { r ->
+                // positions 字段存在但类型不对说明结构被篡改，整体拒绝
+                val positions=r.getJSONObject("positions")
+                require(positions.length() in 0..maxOf(60,limit))
+                val parsed=linkedMapOf<String,RankPosition>()
+                val ids=positions.keys()
+                while(ids.hasNext()) {
+                    val id=ids.next(); val p=positions.getJSONObject(id)
+                    require(id.matches(Regex("[0-9]{1,30}")))
+                    parsed[id]=RankPosition(p.optInt("rank").takeIf { it>0 },p.optString("heat"))
+                }
+                ComicRanking(parsed,r.optInt("totalPages",0),r.optString("updatedText"))
             }
-            ComicRanking(parsed,r.optInt("totalPages",0),r.optString("updatedText"))
-        }
-        CatalogPage(items.distinctBy { it.id },o.getBoolean("hasMore"),ranking)
-    }.getOrNull()
+            CatalogPage(items.distinctBy { it.id },o.getBoolean("hasMore"),ranking)
+        }.getOrNull()
+    }
 }

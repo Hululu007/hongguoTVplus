@@ -286,77 +286,115 @@ open class ContentRepository(
     }
 
 
-    /** 与第三方参考 iOS 客户端的 Discover 对齐：首屏合并频道预加载和首批猜你喜欢，之后沿游标加载。 */
-    open fun recommendations(cursor: RecommendationCursor? = null): RecommendationPage {
-        require(cursor == null || (cursor.cellId.isNotBlank() && cursor.sessionId.isNotBlank() &&
-            cursor.showType.isNotBlank() && cursor.offset >= 0)) { "推荐分页信息已过期，请下拉刷新" }
-        fun change(next: RecommendationCursor): RecommendationPage {
-            val values = linkedMapOf(
-                "cell_id" to next.cellId,
-                "offset" to next.offset.toString(),
-                "limit" to "20",
-                "change_type" to "0",
-                "tab_type" to "16",
-                "show_type" to next.showType,
-                "client_req_type" to "2",
-                "session_id" to next.sessionId,
-            )
-            if (next.clientTemplate.isNotBlank()) values["client_template"] = next.clientTemplate
-            return RecommendationParser.next(catalogJson("$API/reading/bookapi/bookmall/cell/change/v", values), next)
+    /** 单列 cell/change 只传官方视频请求模型赋值的字段。 */
+    private fun nextRecommendationPage(
+        next: RecommendationCursor,
+        filterIds: Set<String>,
+        account: AccountCredentials?,
+        bottomTabRefresh: Boolean = false,
+    ): RecommendationPage {
+        val values = linkedMapOf(
+            "cell_id" to next.cellId,
+            "offset" to next.offset.toString(),
+            "change_type" to "0",
+            "tab_type" to next.channel.tabType.toString(),
+            "client_req_type" to if (bottomTabRefresh) "1" else "2",
+            "session_id" to if (bottomTabRefresh) "" else next.sessionId,
+            "user_is_login" to if (account == null) "0" else "1",
+        )
+        if (filterIds.isNotEmpty()) values["filter_ids"] = filterIds.joinToString(",")
+        if (next.clientTemplate.isNotBlank()) values["client_template"] = next.clientTemplate
+        if (next.planId.isNotBlank()) values["plan_id"] = next.planId
+        if (next.versionTag.isNotBlank()) values["version_tag"] = next.versionTag
+        if (next.tabVersion.isNotBlank()) values["tab_version"] = next.tabVersion
+        if (next.npsInsertRankJson.isNotBlank()) values["nps_insert_rank_json"] = next.npsInsertRankJson
+        if (bottomTabRefresh) {
+            values["refresh_action_info"] = JSONObject().put("refresh_type", 2).toString()
         }
-        var result = if (cursor != null) change(cursor) else {
-            val values = linkedMapOf(
-                "tab_type" to "-1",
-                "offset" to "0",
-                "client_req_type" to "3",
-                "bottom_tab_type" to "7",
-                "bottom_tab_type_list" to "7,0,1,2,3,4",
-            )
-            val initial = RecommendationParser.initial(catalogJson("$API/reading/bookapi/bookmall/tab/v", values))
-            initial.cursor?.let { next ->
-                val more = change(next)
-                RecommendationPage((initial.items + more.items).distinctBy { it.id }, more.cursor,
-                    "${initial.diagnostic}; ${more.diagnostic}")
-            } ?: initial
-        }
-        // 服务端偶尔夹有空页：最多越过两页，单次加载不超过三页，避免空列表卡住或无限请求。
-        repeat(2) {
-            val next = result.cursor
-            if (result.items.isNotEmpty() || next == null) {
-                if (cursor == null && result.items.isEmpty()) throw EmptyRecommendationException(result.diagnostic)
-                return result
-            }
-            val more = change(next)
-            result = more.copy(diagnostic = "${result.diagnostic}; ${more.diagnostic}")
-        }
-        if (result.items.isEmpty() && (cursor == null || result.cursor != null)) {
-            throw EmptyRecommendationException(result.diagnostic)
-        }
-        return result
+        return RecommendationParser.next(catalogJson("$API/reading/bookapi/bookmall/cell/change/v", values, account), next)
     }
 
-    /** 一次补充约 24 部，沿真实游标最多连续取 4 页；每页立即交给界面展示。 */
+    /** 非无限流配置沿 bookmall/tab 续页，不能把页面偏移混入单列 cell 偏移。 */
+    private fun recommendationTabPage(
+        channel: HomeFeedChannel,
+        next: RecommendationCursor?,
+        requestType: String,
+        filterIds: Set<String>,
+        account: AccountCredentials?,
+        bottomTabRefresh: Boolean = false,
+    ): RecommendationPage {
+        val values = linkedMapOf(
+            "tab_type" to channel.tabType.toString(),
+            "offset" to (next?.tabOffset ?: 0L).toString(),
+            "client_req_type" to requestType,
+            "bottom_tab_type" to "7",
+            "landing_bottom_tab_type" to "7",
+            "bottom_tab_type_list" to "7,0,1,2,3,4",
+            "user_is_login" to if (account == null) "0" else "1",
+        )
+        if (next != null) {
+            values["session_id"] = if (bottomTabRefresh) "" else next.sessionId
+            if (next.clientTemplate.isNotBlank()) values["client_template"] = next.clientTemplate
+            if (next.versionTag.isNotBlank()) values["version_tag"] = next.versionTag
+            if (next.tabVersion.isNotBlank()) values["tab_version"] = next.tabVersion
+        }
+        if (filterIds.isNotEmpty()) values["filter_ids"] = filterIds.joinToString(",")
+        if (bottomTabRefresh) values["refresh_action_info"] = JSONObject().put("refresh_type", 2).toString()
+        return RecommendationParser.initial(catalogJson("$API/reading/bookapi/bookmall/tab/v", values, account), channel)
+    }
+
+    /** 首屏、续页和刷新各交付一次实际响应；空页不在网络层私自重试。 */
+    open fun recommendations(
+        cursor: RecommendationCursor? = null,
+        refresh: Boolean = false,
+        filterIds: Set<String> = emptySet(),
+        channel: HomeFeedChannel = HomeFeedChannel.RECOMMEND,
+        bottomTabRefresh: Boolean = false,
+    ): RecommendationPage {
+        if (cursor != null && cursor.channel != channel) {
+            throw IllegalArgumentException("分页信息不属于当前频道，请刷新重试")
+        }
+        val currentAccount = feedAccount
+        val account = if (currentAccount?.cookie.isNullOrBlank()) null else currentAccount
+        if (cursor == null) {
+            return recommendationTabPage(channel, null, if (refresh && !bottomTabRefresh) "1026" else "3",
+                filterIds, account)
+        }
+        if (!cursor.bottomUnlimited) {
+            return recommendationTabPage(channel, cursor, if (bottomTabRefresh) "1" else "2", filterIds,
+                account, bottomTabRefresh)
+        }
+        val continuation = if (bottomTabRefresh) cursor.copy(offset = 0L) else cursor
+        return nextRecommendationPage(continuation, filterIds, account, bottomTabRefresh)
+    }
+
+    /** 海报网格按真实游标补足一批；刷剧单列直接使用 recommendations 的单次结果。 */
     fun recommendationBatch(
         cursor: RecommendationCursor? = null,
-        onPage: (RecommendationPage) -> Unit = {},
+        refresh: Boolean = false,
+        filterIds: Set<String> = emptySet(),
+        channel: HomeFeedChannel = HomeFeedChannel.RECOMMEND,
+        onPage: ((RecommendationPage) -> Unit)? = null,
     ): RecommendationPage {
         var next = cursor
         var batch: RecommendationPage? = null
-        repeat(4) {
-            val page = try { recommendations(next) } catch (problem: Exception) {
+        for (attempt in 0 until 4) {
+            val page = try {
+                recommendations(next, refresh = refresh, filterIds = filterIds, channel = channel)
+            } catch (problem: Exception) {
                 if (Thread.currentThread().isInterrupted || RequestScope.current()?.isCancelled == true) throw problem
-                // 已成功的页面照常交付，后续失败从最后成功的游标继续，不丢弃已拿到的内容。
-                return batch?.let { it.copy(diagnostic = "${it.diagnostic}; batch stopped=${problem.javaClass.simpleName}") }
-                    ?: throw problem
+                val previous = batch
+                if (previous == null) throw problem
+                return previous.copy(diagnostic = "${previous.diagnostic}; batch stopped=${problem.javaClass.simpleName}")
             }
             val previous = batch
-            val items = (previous?.items.orEmpty() + page.items).distinctBy { it.id }
+            val items = (previous?.items.orEmpty() + page.items).distinctBy(Series::id)
             val repeated = previous != null && page.items.isNotEmpty() && items.size == previous.items.size
             val result = RecommendationPage(items, if (repeated) null else page.cursor,
-                listOfNotNull(previous?.diagnostic, page.diagnostic).joinToString("; "))
+                listOfNotNull(previous?.diagnostic, page.diagnostic).joinToString("; "), page.context)
             batch = result
             next = result.cursor
-            onPage(result)
+            onPage?.invoke(result)
             if (items.size >= 24 || next == null) return result
         }
         return checkNotNull(batch)

@@ -55,7 +55,7 @@ object PortraitUi {
 
     /** 手机四项导航，新剧使用红果公开上新日历；搜索从推荐页标题进入。 */
     val TABS = listOf(
-        Tab("home", "推荐", R.drawable.ic_phone_home),
+        Tab("home", "首页", R.drawable.ic_phone_home),
         Tab("rank", "排行榜", R.drawable.ic_phone_rank),
         Tab("new", "新剧", R.drawable.ic_phone_grid),
         Tab("mine", "我的", R.drawable.ic_phone_star),
@@ -64,12 +64,12 @@ object PortraitUi {
     data class Tab(val key: String, val label: String, val icon: Int)
 
     /** 内容铺满页面，胶囊导航悬浮于内容之上。滚动页自行预留底部空间。 */
-    fun scaffold(activity: Activity, activeTab: String, onTab: (String) -> Unit, previousTab: String? = null): Triple<FrameLayout, LinearLayout, LinearLayout> {
+    fun scaffold(activity: Activity, activeTab: String, onTab: (String) -> Unit, previousTab: String? = null, immersive: Boolean = false): Triple<FrameLayout, LinearLayout, LinearLayout> {
         PortraitStyle.refresh(activity)
-        val root = FrameLayout(activity).apply { setBackgroundColor(PortraitStyle.background) }
+        val root = FrameLayout(activity).apply { setBackgroundColor(if (immersive) Color.BLACK else PortraitStyle.background) }
         val content = column(activity)
         root.addView(content, FrameLayout.LayoutParams(-1, -1))
-        val nav = PortraitGlassNavigation(activity, content).apply {
+        val nav = PortraitGlassNavigation(activity, content, if (immersive) true else null).apply {
             gravity = Gravity.CENTER_VERTICAL
             setPadding(dp(activity, 4), dp(activity, 3), dp(activity, 4), dp(activity, 3))
         }
@@ -100,9 +100,9 @@ object PortraitUi {
             rightMargin = dp(activity, 18)
             bottomMargin = dp(activity, 12)
         })
-        paintNav(nav, activeTab, previousTab)
+        paintNav(nav, activeTab, previousTab, immersive)
         PhoneInsets.listen(root) { topInset, bottomInset, imeInset ->
-            content.setPadding(0, topInset, 0, imeInset)
+            content.setPadding(0, if (immersive) 0 else topInset, 0, imeInset)
             (nav.layoutParams as FrameLayout.LayoutParams).apply { bottomMargin = dp(activity, 12) + bottomInset }
             nav.requestLayout()
             nav.visibility = if (imeInset > bottomInset) View.GONE else View.VISIBLE
@@ -110,12 +110,15 @@ object PortraitUi {
         return Triple(root, content, nav)
     }
 
-    fun paintNav(nav: LinearLayout, active: String, previous: String? = null) {
-        fun navigationTab(tab: String?) = when (tab) {
+    private fun navigationTab(tab: String?): String? {
+        return when (tab) {
             "fav" -> "mine"
             "search" -> "home"
             else -> tab
         }
+    }
+
+    fun paintNav(nav: LinearLayout, active: String, previous: String? = null, immersive: Boolean = false) {
         val selectedTab = navigationTab(active)
         val previousTab = navigationTab(previous)
         (nav as? PortraitGlassNavigation)?.selectItem(
@@ -124,7 +127,9 @@ object PortraitUi {
         )
         TABS.forEach { tab ->
             val selected = tab.key == selectedTab
-            val color = if (selected) PortraitStyle.navigationSelected else PortraitStyle.text
+            val color = if (immersive) {
+                if (selected) Color.rgb(151, 201, 110) else Color.rgb(224, 227, 220)
+            } else if (selected) PortraitStyle.navigationSelected else PortraitStyle.text
             nav.findViewWithTag<View>("nav-item:${tab.key}")?.isSelected = selected
             (nav.findViewWithTag<View>("nav-icon:${tab.key}") as? ImageView)?.setColorFilter(color)
             (nav.findViewWithTag<View>("nav-label:${tab.key}") as? TextView)?.apply {

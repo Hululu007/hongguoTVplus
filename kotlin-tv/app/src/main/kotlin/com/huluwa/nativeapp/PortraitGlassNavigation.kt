@@ -27,7 +27,7 @@ import kotlin.math.roundToInt
 import kotlin.math.sin
 
 /** 手机竖屏导航的玻璃底板，只采样导航后方内容，图标和文字保持原始清晰度。 */
-class PortraitGlassNavigation(context: Context, private val content: View) : LinearLayout(context) {
+class PortraitGlassNavigation(context: Context, private val content: View, private val darkOverride: Boolean? = null) : LinearLayout(context) {
     private val density = resources.displayMetrics.density
     private val sampleSize = 4f * density
     private val blurPadding = 24f * density
@@ -218,7 +218,7 @@ class PortraitGlassNavigation(context: Context, private val content: View) : Lin
 
     private fun updateGlassPaint(w: Int, h: Int) {
         paletteRevision = PortraitStyle.revision
-        val dark = PortraitStyle.isDark
+        val dark = darkOverride ?: PortraitStyle.isDark
         // 深色玻璃降低白色高光并加深透射层，浅色继续保留原来的冷色折射。
         tintPaint.shader = LinearGradient(0f, 0f, 0f, h.toFloat(),
             if (dark) intArrayOf(Color.argb(178, 38, 40, 44), Color.argb(155, 28, 31, 35),
@@ -283,7 +283,7 @@ class PortraitGlassNavigation(context: Context, private val content: View) : Lin
         content.getLocationInWindow(sourceLocation)
         getLocationInWindow(navLocation)
         val canvas = captureCanvas!!
-        canvas.drawColor(PortraitStyle.background)
+        canvas.drawColor(if (darkOverride == true) Color.BLACK else PortraitStyle.background)
         val save = canvas.save()
         canvas.scale(1f / sampleSize, 1f / sampleSize)
         canvas.translate((sourceLocation[0] - navLocation[0]) + blurPadding,

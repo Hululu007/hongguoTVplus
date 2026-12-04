@@ -306,9 +306,18 @@ class PhoneSettings(private val activity: MainActivity) {
             focusIndex = choices.indexOf(PortraitStyle.appearance)).show()
     }
 
+    private fun phoneHomeModeLabel(): String {
+        return PortraitHomeMode.current().label
+    }
+
+    private fun showHomeModePicker() {
+        PortraitHomeModePicker(activity).show()
+    }
+
     private fun lookSection(parent: LinearLayout) {
         section(parent, "外观与界面") { group ->
             addRow(group, row("手机外观", phoneAppearanceLabel(), { phoneAppearanceLabel() }) { showAppearancePicker() })
+            addRow(group, row("首页模式", phoneHomeModeLabel(), ::phoneHomeModeLabel, valueColor = accent, onClick = ::showHomeModePicker))
             addRow(group, row("横屏与电视风格", TvStyle.theme.label, { TvStyle.theme.label }) { activity.phoneThemeToggle() })
             addRow(group, row("界面缩放", UiScale.label(activity), { UiScale.label(activity) }) { activity.phoneUiScalePicker() })
             addRow(group, row("启动方向", OrientationMode.of(library.orientationMode).label, { OrientationMode.of(library.orientationMode).label }) { activity.phoneOrientationPicker() })
