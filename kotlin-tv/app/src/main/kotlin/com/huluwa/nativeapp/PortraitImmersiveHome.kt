@@ -33,7 +33,7 @@ internal class PortraitImmersiveHome(
     private val pager = ViewPager2(activity)
     private val adapter = FeedAdapter()
     private val pageChanges = PageChanges()
-    private val header = PortraitUi.row(activity)
+    private val header = FrameLayout(activity)
     private val channelTabs = ArrayList<FeedChannelTab>()
     private val information = PortraitUi.column(activity)
     private val status = PortraitUi.text(activity, "正在准备剧集…", 11f, Color.WHITE)
@@ -99,16 +99,18 @@ internal class PortraitImmersiveHome(
     }
 
     private fun buildHeader() {
-        header.setPadding(dp(20), dp(4), dp(8), 0)
+        header.setPadding(dp(12), dp(4), dp(12), 0)
+        val channels = PortraitUi.row(activity)
         for (channel in listOf(HomeFeedChannel.COMIC, HomeFeedChannel.HUMAN, HomeFeedChannel.RECOMMEND)) {
             val tab = FeedChannelTab(channel)
             channelTabs.add(tab)
             val params = LinearLayout.LayoutParams(-2, dp(48))
-            if (channel != HomeFeedChannel.RECOMMEND) params.marginEnd = dp(20)
-            header.addView(tab, params)
+            if (channel != HomeFeedChannel.RECOMMEND) params.marginEnd = dp(24)
+            channels.addView(tab, params)
         }
-        header.addView(View(activity), LinearLayout.LayoutParams(0, 1, 1f))
-        header.addView(iconButton(R.drawable.ic_search, "搜索", "search"), LinearLayout.LayoutParams(dp(44), dp(44)))
+        header.addView(channels, LayoutParams(-2, dp(48), Gravity.CENTER))
+        header.addView(iconButton(R.drawable.ic_search, "搜索", "search"),
+            LayoutParams(dp(44), dp(44), Gravity.END or Gravity.CENTER_VERTICAL))
         stage.addView(header, LayoutParams(-1, dp(52), Gravity.TOP))
         updateHeader(false)
     }
@@ -583,7 +585,8 @@ internal class PortraitImmersiveHome(
     }
 
     private inner class FeedChannelTab(val channel: HomeFeedChannel) : FrameLayout(activity) {
-        private val label = PortraitUi.text(activity, channel.label, 16f, Color.WHITE)
+        private val label = PortraitUi.text(activity, channel.label, 18f, Color.WHITE)
+        private val underline = View(activity)
         private val loading = ImageView(activity)
         private val refreshAnimation = AnimationUtils.loadAnimation(activity, R.anim.phone_feed_refresh)
 
@@ -599,20 +602,27 @@ internal class PortraitImmersiveHome(
             label.setTypeface(null, Typeface.BOLD)
             label.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
             val labelParams = LayoutParams(-2, -2, Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL)
-            labelParams.bottomMargin = dp(10)
+            labelParams.bottomMargin = dp(12)
             addView(label, labelParams)
+            underline.background = PortraitStyle.shape(activity, Color.WHITE, 2)
+            underline.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+            underline.visibility = View.INVISIBLE
+            val underlineParams = LayoutParams(dp(16), dp(3), Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL)
+            underlineParams.bottomMargin = dp(4)
+            addView(underline, underlineParams)
             loading.setImageResource(R.drawable.ic_phone_feed_loading)
             loading.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
             loading.visibility = View.GONE
             val loadingParams = LayoutParams(dp(20), dp(20), Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL)
-            loadingParams.bottomMargin = dp(10)
+            loadingParams.bottomMargin = dp(12)
             addView(loading, loadingParams)
         }
 
         fun update(selected: Boolean, refreshing: Boolean) {
             isSelected = selected
-            label.textSize = if (selected) 24f else 16f
-            label.alpha = if (selected) 1f else .4f
+            // 短剧频道采用相同字号，通过亮度和下方短条表示选中状态。
+            label.alpha = if (selected) 1f else .7f
+            underline.visibility = if (selected) View.VISIBLE else View.INVISIBLE
             val showLoading = selected && refreshing
             // 官方刷新时用圆环替换频道文字，文字保留占位，避免相邻频道跳动。
             label.visibility = if (showLoading) View.INVISIBLE else View.VISIBLE

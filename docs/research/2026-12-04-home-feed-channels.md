@@ -69,8 +69,8 @@ refresh_action_info={"refresh_type":2}
 
 本次视觉对照另使用本地 `红果官方源码/output/`，其 `apktool_out/apktool.yml` 标注版本为 `7.4.5.32 / 74532`。以下路径均相对此目录，仅作为静态布局和动效依据。
 
-- `apktool_out/res/layout/aw7.xml` 及 `b0m.xml`：标签按文字宽度排列，左侧留白 20dp、标签间距 20dp，选中字号 24sp、普通字号 16sp，隐藏指示线。
-- `sources/com/dragon/read/widget/tab/SlidingTabLayout.java`：普通标签使用 0.4 的透明度，文字底部对齐；本项目另保留至少 44dp 的触摸宽度，搜索入口独立靠右。
+- 短剧页在 `sources/com/dragon/read/component/biz/impl/seriesmall/SeriesMallFragment.java` 的 `Oi()` 中覆盖通用布局参数；`ComicBookTabOptConfigV719` 分支选中与普通字号均默认为 18sp、标签间距 24dp、普通标签透明度 0.7。本项目采用这组参数，三个频道整体居中，搜索入口独立靠右，并保留至少 44dp 的触摸宽度。
+- 根据用户对官方 App 实际样式的反馈，选中频道下方保留居中的白色圆角短条，本项目尺寸为 16dp × 3dp；切换频道或刷新时不放大字体。`aw7.xml` / `b0m.xml` 中的 24sp 通用默认值不代表短剧页最终运行字号。
 - `sources/yu7/c.java` 的 `w()` / `t()`：刷新时文字设为不可见并保留尺寸，在原标签位置展示 20dp 旋转控件，结束后恢复文字。
 - `apktool_out/assets/pull_to_refresh_rotation.json`：白色渐变圆环匀速旋转，约一秒一圈。本项目用原生渐变圆环资源及旋转动画实现，在控件移除时停止动画。
 
