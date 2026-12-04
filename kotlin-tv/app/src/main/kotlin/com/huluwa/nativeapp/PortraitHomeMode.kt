@@ -20,7 +20,7 @@ enum class PortraitHomeMode(val label: String, val summary: String) {
 
     companion object {
         fun current(): PortraitHomeMode {
-            val stored = StartupSettings.string("phoneHomeMode")
+            val stored = StartupSettings.string("phoneHomeModeV2")
             for (mode in entries) {
                 if (mode.name == stored) return mode
             }

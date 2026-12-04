@@ -7163,11 +7163,11 @@ class MainActivity: Activity() {
         if(!activityInitialized || !foreground || isFinishing || isDestroyed || !library.isLoaded || initialCatalogPending) return
         if(!phoneLayout() || resources.configuration.orientation!=android.content.res.Configuration.ORIENTATION_PORTRAIT) return
         if(screen!="catalog" || phoneTab!="home" || phoneDetailCollection || !hasWindowFocus()) return
-        if(StartupSettings.int("phoneHomeModePromptedV2")!=0 || TvDialog.topmostDialog()!=null) return
+        if(StartupSettings.int("phoneHomeModePromptedV3")!=0 || TvDialog.topmostDialog()!=null) return
         phoneHomeModePrompt=PortraitHomeModePicker(this).show().apply {
             setOnDismissListener { phoneHomeModePrompt=null }
         }
-        StartupSettings.set("phoneHomeModePromptedV2",1)
+        StartupSettings.set("phoneHomeModePromptedV3",1)
     }
 
     fun phoneSetHomeMode(mode: PortraitHomeMode) {
@@ -7175,7 +7175,7 @@ class MainActivity: Activity() {
         rememberPhoneCatalogPosition()
         cancelWork()
         phoneImmersiveHome?.setActive(false)
-        StartupSettings.set("phoneHomeMode",mode.name)
+        StartupSettings.set("phoneHomeModeV2",mode.name)
         phoneImmersiveHome?.resetFeed()
         if(screen=="settings") phoneRefreshSettingsValues()
         else if(screen=="catalog" && phoneTab=="home") renderPhone()

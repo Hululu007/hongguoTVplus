@@ -13,7 +13,7 @@ import java.util.concurrent.Executors
 object StartupSettings {
     private const val PREFS = "native-ui-v1"
     private const val MIGRATED = "migrated-v1"
-    private val keys = setOf("theme", "uiScale", "orientationMode", "phoneAppearance", "phoneHomeMode", "phoneHomeModePromptedV2", "phoneHomeSwipeHint", "backdropStyle",
+    private val keys = setOf("theme", "uiScale", "orientationMode", "phoneAppearance", "phoneHomeModeV2", "phoneHomeModePromptedV3", "phoneHomeSwipeHint", "backdropStyle",
         "favoriteSort", "newReleaseWindow", "newReleaseDay", "nativeSigningMode", "nativePlaybackAlgorithmStrategy", "mineContentTab", "offlineDownloadConcurrency",
         "nativeCustomAlgorithms", "nativeCustomAlgorithm", "accountAutoSync", "accountAutoSyncSince", "accountAutoSyncOwner")
     private val main = Handler(Looper.getMainLooper())
