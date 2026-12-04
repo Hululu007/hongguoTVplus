@@ -7434,11 +7434,11 @@ class MainActivity: Activity() {
             val history=library.recommendationHistory(repository.feedAccount,phoneRecommendationKey.channel)
             val candidates=phoneImmersiveHome?.recommendationMaterials()?.takeIf { it.isNotEmpty() }
                 ?: phoneRecommendationItems.map { RecommendationMaterial.fromSeries(it) }
-            PortraitRecommendationSession.request(phoneRecommendationKey.channel,resources.displayMetrics.widthPixels).copy(
-                materials=(history+candidates).distinct(),
-                latestImpressionGids=history.mapNotNull { it.groupId.takeIf(String::isNotBlank) }.takeLast(10),
-                firstScreenImpressionGids=phoneRecommendationContext?.firstScreenImpressionGids.orEmpty(),
-                currentSeriesId=phoneImmersiveHome?.currentSeriesId().orEmpty())
+            PortraitRecommendationSession.request(phoneRecommendationKey.channel,resources.displayMetrics.widthPixels,
+                tabRequest=cursor==null || !cursor.bottomUnlimited).copy(
+                // 官方消费过滤默认保留最近十条；最近曝光开关默认关闭，不能拿跨进程历史冒充。
+                materials=(history.takeLast(10)+candidates).distinct(),
+                firstScreenImpressionGids=phoneRecommendationContext?.firstScreenImpressionGids.orEmpty())
         } else null
         val request=PhoneRecommendationRequest(phoneRecommendationKey,repository.feedAccount,phoneRecommendationItems,cursor,
             requestContext,more,refresh,generation)

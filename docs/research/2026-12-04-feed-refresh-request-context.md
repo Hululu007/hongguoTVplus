@@ -1,55 +1,41 @@
 # 刷剧冷启动、刷新与推荐过滤上下文
 
-日期：2026-12-04。
+日期：2026-12-04。本说明按再次核对后的最终实现整理。
 
-## 官方源码依据
+## 对照对象与范围
 
-本次读取本机 `红果官方源码/output/sources/` 与对应 smali，版本为 `7.4.5.32 / 74532`。以下均为相对此目录的静态源码定位；未取得官方运行时抓包，不能据此断言所有账号、设备或实验组采用相同策略。
+本机 `红果官方源码/output/` 标注版本为 `7.4.5.32 / 74532`。本次对齐三个单列频道的普通网络请求支路与可确认的默认配置，依据 Java 反编译及对应 smali；没有取得官方线上实验配置或运行时抓包。
 
-- `com/dragon/read/component/shortvideo/impl/feedtab/FeedTabDataStrategyAgency.java`：`i3()` 从 `recommendGroupId` 取过滤 ID；`b3()` 合并消费记录、落地缓存和待播放候选；`h3()` 合并原始 `RecFilterInfo`；`d3()` 返回近期曝光的推荐组。
-- `com/dragon/read/component/biz/impl/bookmall/ob.java` 的 `Je()`：手动刷新使用 `ClientReqType.Refresh`，清空服务端会话，携带上述过滤数据。
-- `com/dragon/read/component/biz/impl/bookmall/holder/video/vm/VideoTabVMModel`：单列刷新偏移归零，传 `filter_ids`、`rec_filter_info_list`、`first_screen_impression_gids`、`session_uuid`、`screen_width_px` 和 `refresh_action_info`。反编译缺失部分以 `apktool_out/smali_classes16/.../VideoTabVMModel.smali` 和同目录 `a.smali` 为依据。
-- `j24/d1.java`：从 `cell_extra_data.rec_filter_info` 收集服务端过滤信息，并与请求过滤列表合并。
-- `com/dragon/read/component/biz/impl/BsHongguoFirstColdStartPreloadImpl.java`：`video_feed` 冷启动后的首次请求设置 `is_video_feed_tab_first_request_cold_start=true`。
-- `py6/a.java`：生成推荐会话 UUID，进程内复用；官方另有进入后台超过配置时长后重建会话的逻辑。
-- `FeedTabDataStrategyAgency.F3()` 将当前位置之后的候选交给落地缓存；`com/dragon/read/component/shortvideo/impl/landingcache/f.java` 对已消费候选提供重复清理路径。续看上一部另受 `VideoFeedContinueWatchClientConfigV739` 实验控制。
+推荐、真人剧、漫剧分别使用 `tab_type=16/39/36`。首屏直接使用 `bookmall/tab/v` 的 `Open(3)`；点击首页使用 `Refresh(1)`，无限流上下文走 `cell/change/v`，没有单元上下文或非无限流走 `tab/v`。刷新偏移归零，显式清空服务端 `session_id`，保留所属频道的计划、模板和版本。
 
-## 原实现的问题
+## 再次核对后修正的差异
 
-1. 解析推荐时仅保留作品 ID、剧名和封面，丢失推荐组 ID 与原始过滤模型。
-2. 刷新只带已浏览作品 ID 和 `refresh_type=2`，没有携带推荐组、未消费候选和曝光上下文。
-3. 刷剧历史只存在内存中；冷启动重复播放缓存第一部，长列表落盘也始终截取最前面的 120 部。
-4. 没有单元上下文的点击刷新退化成 `Open(3)`；非无限流刷新沿用了旧 tab 偏移。
-
-## 请求变化
-
-仅刷剧入口注入新增上下文，频道、账号 Cookie、签名和服务端分页仍沿用原有链路。
-
-| 参数 | 冷启动首屏 | 点击底部首页刷新 |
+| 项目 | 上一版差异 | 本次修正及依据 |
 | --- | --- | --- |
-| 接口 | `bookmall/tab/v` | 有无限流上下文走 `cell/change/v`，否则走 `tab/v` |
-| `client_req_type` | `3` | `1` |
-| `offset` | `0` | `0` |
-| `session_id` | 不继承旧进程服务端会话 | 显式清空 |
-| `session_uuid` | 当前进程生成的 UUID | 复用同一 UUID |
-| `video_tab_cold_start` | 本进程首次刷剧请求为 `1` | 不伪造新的冷启动 |
-| `is_video_feed_tab_first_request_cold_start` | 本进程首次请求推荐频道时为 `true` | 已请求过推荐频道后不再设置 |
-| `cold_start_session` | 仅首次安装启动满足条件时为 `1` | 首次安装启动且偏移为零时保留官方条件 |
-| `filter_ids` | 已保存记录与缓存候选的推荐组 ID | 近期消费记录与待播放候选的推荐组 ID，另带当前作品 ID |
-| `rec_filter_info_list` | 透传记录和候选中的服务端过滤模型 | 同左 |
-| `screen_width_px` | 当前设备真实屏幕宽度 | 同左 |
-| `refresh_action_info` | 普通打开不设置 | `refresh_type=2`、首屏推荐组、近期曝光组、`has_active_refresh=false` |
+| `video_tab_cold_start` | 每个进程的首次刷剧请求标记为 `1` | 按 `sk4/j0.java`：启动次数为二且从未渲染过刷剧首帧时才标记。首帧后保存完成状态，普通冷启动不冒充该场景 |
+| `cold_start_session` | 所有接口都要求偏移为零 | 按 `NsCommonDependImpl.isFirstLaunchByLaunchCount()` 只用于首次安装启动；tab 请求遵循首次启动条件，cell 请求还要求偏移为零 |
+| `is_video_feed_tab_first_request_cold_start` | 没有区分 tab 和 cell 调用 | 按 `BsHongguoFirstColdStartPreloadImpl` 只在推荐频道的首次 tab 请求设置，每进程一次；后台更新 UUID 不重置该标记 |
+| 推荐会话 | 只在进程开始时生成 UUID | 按 `py6/a.java`、`m14/j.java`、`SessionDurationConfig`，前台期间及短暂后台复用，后台达到默认五分钟后更新；Activity 配置重建不视为后台 |
+| `filter_ids` | 缺组 ID 时改用作品 ID，且无条件加当前作品 ID | 按 `FeedTabDataStrategyAgency.i3/b3` 使用服务端推荐组字符串。无组 ID 不补造、不强制转 Long；普通流不添加只属于特殊承接内容的作品 ID |
+| 消费过滤窗口 | 把保存的六十条历史全部传入请求 | 按默认消费记录窗口取最近十条，与待播放候选合并；六十条仍用于本地候选选择 |
+| 首屏曝光基线 | 将单列首屏前九组当成基线 | `VideoTabVMModel.g()` 的前九组采集属于 `video_episode` 外层页；当前三个单列频道不伪造，默认基线为空 |
+| 曝光字段的位置 | tab 续页也携带顶层首屏曝光列表 | `BookstoreTabRequest` 没有该字段，只有 cell 请求携带；tab 刷新动作也不补造首屏与最近曝光字段 |
+| 最近曝光 | 用跨进程观看历史拼出十组 | `VideoFeedTabRefreshLatestImpressionGidsV687` 默认 `max_size=0`；默认不采集。单列 cell 请求仅在推荐、真人剧或 `VideoFeed(7)` 模板下保留对应的空字符串字段 |
+| 响应过滤模型 | 遗漏原始单元上下文 | 保留 `cell_extra_data.rec_filter_info`，包括父子单元及不能渲染成作品的单元；额外并入请求由 `VideoFeedBottomBarFilterConfig` 控制，默认关闭，仅适用于推荐频道 |
+| 网络刷新后缓存回退 | 服务器返回全已看内容时直接切本地候选 | 移除无实验条件的响应后回退，保持普通网络刷新分支；官方缓存刷新优化仍保持关闭 |
 
-`first_screen_impression_gids` 使用首屏返回的推荐组作为会话基线；普通续页保持该基线，最近曝光则仅来自真实选页。推荐组缺失的旧缓存保留作品 ID 兜底，不构造假的 `RecFilterInfo`。服务端没有下发的 `latest_refresh_data` 不自行补造。
+`UserRefreshActionData.refresh_type` 继续使用整数 `2`，单列 cell 请求带空首屏基线和 `has_active_refresh=false`。`latest_refresh_data` 没有确认的赋值来源，继续不补造。
 
-## 页面与缓存变化
+原始 `rec_filter_info` 随作品保留，供已消费与待播放材料构成 `rec_filter_info_list`；额外响应过滤合并支路与材料自身的过滤模型分开处理，不因保存了原始响应就擅自启用实验。
 
-- 推荐材料随作品快照保留；近期实际浏览记录按账号与频道隔离，最多保存 60 部，最近曝光请求取其中最后 10 个有效推荐组。
-- 每次真实选页保存当前位置及后续未浏览候选，最多保留 120 部；冷启动跳过已浏览作品，并限制候选缓存有效期为一天。
-- 冷启动网络返回时保留已经开始播放的未看缓存候选，过滤其余已浏览作品，避免普通内容更新打断播放。
-- 刷新保留当前及此前浏览内容，将未浏览响应接在后面并定位到第一部；如果本批响应均已浏览，允许继续消费本频道缓存的未看候选。没有可用候选时保留当前剧并明确提示。
-- 候选、过滤模型和请求现场不会借用其他频道或账号；预加载、仅收到列表、后台页面均不写入实际浏览记录。
+## 页面和落盘
 
-60 部历史、120 部候选、一天有效期和缓存兜底是本项目的有界实现取值，不宣称等于官方全部实验参数。当前继续采用普通网络刷新，没有开启官方依赖实验配置的刷新缓存优化，也未接入官方私有曝光上报、续看实验和后台会话超时配置。
+- 真实选页记录按账号、频道隔离，最多保存六十部；当前位置及后续未浏览候选采用滚动窗口，最多一百二十部，有效期一天。
+- 冷启动优先使用有效未浏览候选，并建立新服务端会话。网络更新保留已经开始播放的候选，避免重排打断播放。
+- 手动刷新保留当前及此前内容，将本批未浏览响应接在后面并定位到第一部；没有可用的新候选时保留当前剧并提示。
+- 出首帧完成标记独立于选页、预加载与取址完成，只有当前前台视频实际出画面时更新。
+- 旧版没有真实启动次数的用户按已使用状态迁移，避免升级后伪造首次、第二次启动标记。
 
-本次按用户要求只修改源码及说明，不执行编译、构建、测试、接口探测或实机操作。
+上述本地缓存容量属于本项目的资源限制。官方动态实验、私有推荐日志上报和续看实验不据静态默认值推断为当前线上行为；此处的“一致”范围是上述直接网络请求链及明确默认条件。
+
+本次仅做源码对照与修改，没有执行编译、构建、测试、接口探测或实机操作。

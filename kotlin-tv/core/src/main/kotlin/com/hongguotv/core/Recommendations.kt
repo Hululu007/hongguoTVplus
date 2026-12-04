@@ -18,7 +18,7 @@ data class RecommendationMaterial(
     val groupId: String = "",
     val recFilterInfo: String = "",
 ) {
-    val filterId get() = groupId.ifBlank { seriesId }
+    val filterId get() = groupId
 
     fun toJson(): JSONObject = JSONObject().put("series_id", seriesId).put("recommend_group_id", groupId)
         .apply { if (recFilterInfo.isNotBlank()) put("rec_filter_info", JSONObject(recFilterInfo)) }
@@ -30,50 +30,55 @@ data class RecommendationMaterial(
             val id = value.str("series_id")
             if (!id.matches(Regex("[0-9]{1,30}")) || id == "0") return null
             val info = value.optJSONObject("rec_filter_info")
-            val group = value.str("recommend_group_id").ifBlank { info?.str("rec_group_id").orEmpty() }
-                .takeIf { it.toLongOrNull()?.let { number -> number > 0L } == true }.orEmpty()
+            // 官方按字符串透传推荐组，不要求它能转换成 Long。
+            val group = value.str("recommend_group_id")
             return RecommendationMaterial(id, group, info?.toString().orEmpty())
         }
     }
 }
 
-/** 单次请求的不可变现场；会话来自进程，材料来自当前频道，最近曝光只记录实际选中的剧。 */
+/** 单次请求的不可变现场；会话跨页面复用，材料来自当前频道，可选曝光字段遵循官方开关。 */
 data class RecommendationRequestContext(
     val sessionUuid: String,
     val screenWidthPx: Int,
-    val coldStart: Boolean = false,
+    val videoTabColdStart: Boolean = false,
     val firstVideoFeedRequest: Boolean = false,
     val firstAppLaunch: Boolean = false,
     val materials: List<RecommendationMaterial> = emptyList(),
     val latestImpressionGids: List<String> = emptyList(),
     val firstScreenImpressionGids: List<Long> = emptyList(),
-    val currentSeriesId: String = "",
+    // 官方 VideoFeedBottomBarFilterConfig 默认关闭，仅其推荐频道实验支路追加未渲染单元。
+    val mergeResponseFilterInfos: Boolean = false,
 ) {
-    val filterIds: Set<String> get() = materials.mapTo(linkedSetOf()) { it.filterId }.apply {
-        if (currentSeriesId.isNotBlank()) add(currentSeriesId)
+    val filterIds: Set<String> get() = materials.mapNotNullTo(linkedSetOf()) {
+        it.filterId.takeIf(String::isNotBlank)
     }
 
-    fun appendTo(values: MutableMap<String, String>, refresh: Boolean, initial: Boolean) {
+    fun appendTo(values: MutableMap<String, String>, refresh: Boolean, initial: Boolean,
+        cellRequest: Boolean = false, serverFilterInfos: List<String> = emptyList()) {
         values["session_uuid"] = sessionUuid
         if (screenWidthPx > 0) values["screen_width_px"] = screenWidthPx.toString()
         values["bottom_tab_type"] = "7"
         if (initial) {
-            values["video_tab_cold_start"] = if (coldStart) "1" else "0"
-            if (firstVideoFeedRequest) values["is_video_feed_tab_first_request_cold_start"] = "true"
+            values["video_tab_cold_start"] = if (videoTabColdStart) "1" else "0"
         }
+        if (!cellRequest && firstVideoFeedRequest) values["is_video_feed_tab_first_request_cold_start"] = "true"
         // cold_start_session 表示首次安装启动，不能把每次杀进程重开都当成新用户。
-        if (firstAppLaunch && values["offset"] == "0") values["cold_start_session"] = "1"
-        val infos = materials.mapNotNull { material ->
-            material.recFilterInfo.takeIf(String::isNotBlank)?.let { JSONObject(it) }
-        }.distinctBy { it.toString() }
+        if (firstAppLaunch && (!cellRequest || values["offset"] == "0")) values["cold_start_session"] = "1"
+        // 对齐 j24.d1.e：额外响应模型合并只用于推荐频道且受实验开关控制。
+        val supplemental = if (mergeResponseFilterInfos && values["tab_type"] == "16") serverFilterInfos else emptyList()
+        val infos = (materials.map { it.recFilterInfo } + supplemental)
+            .filter(String::isNotBlank).map { JSONObject(it) }.distinctBy { it.toString() }
         if (infos.isNotEmpty()) values["rec_filter_info_list"] = JSONArray(infos).toString()
-        if (!initial) values["first_screen_impression_gids"] = JSONArray(firstScreenImpressionGids).toString()
+        if (cellRequest) values["first_screen_impression_gids"] = JSONArray(firstScreenImpressionGids).toString()
         if (refresh) {
-            values["refresh_action_info"] = JSONObject().put("refresh_type", 2)
-                .put("first_screen_impression_gids", JSONArray(firstScreenImpressionGids))
-                .put("has_active_refresh", false)
-                .put("latest_impression_gids", latestImpressionGids.joinToString(","))
-                .toString()
+            val action = JSONObject().put("refresh_type", 2).put("has_active_refresh", false)
+            if (cellRequest) action.put("first_screen_impression_gids", JSONArray(firstScreenImpressionGids))
+            // 官方 wi5.n.d：仅单列 cell 请求按频道、模板带近期曝光，tab 模型没有对应赋值。
+            if (cellRequest && (values["tab_type"] in setOf("16", "39") || values["client_template"] == "7")) {
+                action.put("latest_impression_gids", latestImpressionGids.joinToString(","))
+            }
+            values["refresh_action_info"] = action.toString()
         }
     }
 }
@@ -93,6 +98,7 @@ data class RecommendationCursor(
     val tabOffset: Long = 0L,
     val npsInsertRankJson: String = "",
     val firstScreenImpressionGids: List<Long> = emptyList(),
+    val recFilterInfos: List<String> = emptyList(),
 )
 data class RecommendationPage(
     val items: List<Series>,
@@ -128,40 +134,50 @@ internal object RecommendationParser {
             if (count > 0) "全 $count 集" else "")
     }
 
+    private fun filterInfo(row: JSONObject): JSONObject? {
+        val raw = row.opt("rec_filter_info").takeUnless { it == JSONObject.NULL }
+            ?: row.optJSONObject("cell_extra_data")?.opt("rec_filter_info")
+        return when (raw) {
+            is JSONObject -> raw
+            is String -> runCatching { JSONObject(raw) }.getOrNull()
+            else -> null
+        }
+    }
+
+    private fun collectFilterInfos(cells: List<JSONObject>, depth: Int = 0): List<String> {
+        if (depth > 12) return emptyList()
+        return cells.flatMap { cell ->
+            listOfNotNull(filterInfo(cell)?.toString()) + collectFilterInfos(rows(cell.opt("cell_data")), depth + 1)
+        }.distinct()
+    }
+
     private fun withMaterial(item: Series, vararg rows: JSONObject): Series {
         var group = ""
         var info: JSONObject? = null
         for (row in rows) {
             if (group.isBlank()) group = row.str("recommend_group_id")
-            if (info == null) {
-                val raw = row.opt("rec_filter_info").takeUnless { it == JSONObject.NULL }
-                    ?: row.optJSONObject("cell_extra_data")?.opt("rec_filter_info")
-                info = when (raw) {
-                    is JSONObject -> raw
-                    is String -> runCatching { JSONObject(raw) }.getOrNull()
-                    else -> null
-                }
-            }
+            if (info == null) info = filterInfo(row)
         }
         val value = JSONObject().put("series_id", item.id).put("recommend_group_id", group)
         if (info != null) value.put("rec_filter_info", info)
         return item.copy(recommendation = RecommendationMaterial.fromJson(value))
     }
 
-    private fun collect(cell: JSONObject, out: MutableList<Series>, depth: Int = 0) {
+    private fun collect(cell: JSONObject, out: MutableList<Series>, depth: Int = 0,
+        ancestors: List<JSONObject> = emptyList()) {
         if (depth > 12) return
         for (video in rows(cell.opt("video_data"))) {
             val detail = video.optJSONObject("video_detail") ?: video
             val item = series(detail, video)
-            if (item != null) out.add(withMaterial(item, detail, video, cell))
+            if (item != null) out.add(withMaterial(item, detail, video, cell, *ancestors.toTypedArray()))
             for (child in rows(detail.opt("video_detail_list"))) {
                 val nested = series(child)
-                if (nested != null) out.add(withMaterial(nested, child, video, cell))
+                if (nested != null) out.add(withMaterial(nested, child, video, cell, *ancestors.toTypedArray()))
             }
         }
         for (detail in rows(cell.optJSONObject("video_detail")?.opt("video_detail_list"))) {
             val item = series(detail)
-            if (item != null) out.add(withMaterial(item, detail, cell))
+            if (item != null) out.add(withMaterial(item, detail, cell, *ancestors.toTypedArray()))
         }
         for (book in rows(cell.opt("book_data"))) {
             val id = book.str("book_id")
@@ -171,7 +187,7 @@ internal object RecommendationParser {
             out.add(Series(id, title, cleanUrl(book.str("thumb_url")), book.str("abstract"),
                 if (count > 0) "全 $count 集" else ""))
         }
-        for (child in rows(cell.opt("cell_data"))) collect(child, out, depth + 1)
+        for (child in rows(cell.opt("cell_data"))) collect(child, out, depth + 1, listOf(cell) + ancestors)
     }
 
     fun initial(root: JSONObject, channel: HomeFeedChannel = HomeFeedChannel.RECOMMEND): RecommendationPage {
@@ -224,8 +240,8 @@ internal object RecommendationParser {
             bottomUnlimited = tab.optBoolean("bottom_unlimited", false),
             tabOffset = tab.optLong("next_offset", 0L),
             npsInsertRankJson = tab.optJSONObject("nps_insert_rank")?.toString().orEmpty(),
-            firstScreenImpressionGids = items.mapNotNull { it.recommendation?.groupId?.toLongOrNull() }
-                .distinct().take(9),
+            // 官方只在 video_episode 外层页采集前九个首屏组；当前三个单列频道不伪造该基线。
+            recFilterInfos = collectFilterInfos(cells),
         )
         val cursor = if (context.bottomUnlimited || tab.optBoolean("has_more", false)) context else null
         val unique = items.distinctBy(Series::id)
@@ -241,7 +257,8 @@ internal object RecommendationParser {
         if (cell != null) collect(cell, items)
         val offset = data.optLong("next_offset", 0L)
         // 官方直接写回响应会话，空字符串也会清除旧会话；has_more 独立于偏移是否增长。
-        val context = previous.copy(offset = offset, sessionId = data.str("session_id"))
+        val context = previous.copy(offset = offset, sessionId = data.str("session_id"),
+            recFilterInfos = collectFilterInfos(listOfNotNull(cell)))
         val cursor = if (data.optBoolean("has_more", false)) context else null
         val unique = items.distinctBy(Series::id)
         val diagnostic = "tab=${previous.channel.tabType} change=${cell != null} cells=${rows(cell?.opt("cell_data")).size} " +

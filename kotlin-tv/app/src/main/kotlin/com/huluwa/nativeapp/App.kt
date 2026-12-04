@@ -10,6 +10,11 @@ import android.content.Context
  * 崩溃的展示不走这里——MainActivity 冷启动时检测未提示过的记录再弹（见 onCreate）。
  */
 class App: Application() {
+    override fun onCreate() {
+        super.onCreate()
+        registerActivityLifecycleCallbacks(PortraitRecommendationSession)
+    }
+
     override fun attachBaseContext(base: Context) {
         super.attachBaseContext(base)
         CrashReporter.install(base)

@@ -347,9 +347,7 @@ internal class PortraitImmersiveHome(
         if (closed || !pending || activeChannel != activity.homeFeedChannelPhone) return fresh
         val consumed = seenSeriesIds()
         val hidden = activity.phoneLibrary.hidden()
-        val freshCandidates = fresh.filter { it.id !in consumed && it.id !in hidden }
-        // 服务端本批全是已浏览内容时，仍可消费本频道已经缓存的未看候选。
-        val candidates = freshCandidates.ifEmpty { items.drop(pager.currentItem + 1).filter { it.id !in consumed && it.id !in hidden } }
+        val candidates = fresh.filter { it.id !in consumed && it.id !in hidden }
         val previous = items.take(pager.currentItem + 1)
         val previousId = items.getOrNull(pager.currentItem)?.id.orEmpty()
         val seen = HashSet<String>()
@@ -487,6 +485,7 @@ internal class PortraitImmersiveHome(
     private fun onPreviewState(state: TvHomePlayback.State) {
         if (state.seriesId != selectedId) return
         previewState = state
+        if (active && !state.showCover && !state.failed) PortraitRecommendationSession.markVideoRendered()
         attachPlayers()
         val number = state.episodeIndex + 1
         val series = items.getOrNull(pager.currentItem)

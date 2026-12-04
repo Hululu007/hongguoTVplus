@@ -313,7 +313,8 @@ open class ContentRepository(
         if (bottomTabRefresh) {
             values["refresh_action_info"] = JSONObject().put("refresh_type", 2).toString()
         }
-        requestContext?.appendTo(values, refresh = bottomTabRefresh, initial = false)
+        requestContext?.appendTo(values, refresh = bottomTabRefresh, initial = false, cellRequest = true,
+            serverFilterInfos = next.recFilterInfos)
         return RecommendationParser.next(catalogJson("$API/reading/bookapi/bookmall/cell/change/v", values, account), next)
     }
 
@@ -347,7 +348,8 @@ open class ContentRepository(
             values["session_id"] = ""
             values["refresh_action_info"] = JSONObject().put("refresh_type", 2).toString()
         }
-        requestContext?.appendTo(values, refresh = bottomTabRefresh, initial = next == null)
+        requestContext?.appendTo(values, refresh = bottomTabRefresh, initial = next == null,
+            serverFilterInfos = next?.recFilterInfos.orEmpty())
         val page = RecommendationParser.initial(catalogJson("$API/reading/bookapi/bookmall/tab/v", values, account), channel)
         if (next == null || bottomTabRefresh) return page
         val context = page.context?.copy(firstScreenImpressionGids = next.firstScreenImpressionGids)
