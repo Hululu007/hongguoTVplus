@@ -44,8 +44,8 @@ internal class PortraitImmersiveHome(
     private val information = PortraitUi.column(activity)
     private val title = PortraitUi.text(activity, "", 18f, Color.WHITE)
     private val introRow = PortraitUi.row(activity)
-    private val introText = PortraitUi.text(activity, "", 14f, Color.argb(184, 255, 255, 255))
-    private val introToggle = PortraitUi.text(activity, "展开", 14f, Color.WHITE)
+    private val introText = PortraitUi.text(activity, "", 16f, Color.argb(184, 255, 255, 255))
+    private val introToggle = PortraitUi.text(activity, "展开", 16f, Color.WHITE)
     private val metadata = PortraitUi.row(activity)
     private val continueLabel = PortraitUi.text(activity, "继续观看", 13f, Color.WHITE)
     private val favoriteButton = ImageView(activity)
@@ -152,6 +152,7 @@ internal class PortraitImmersiveHome(
         val titleParams = LinearLayout.LayoutParams(-2, -2)
         titleParams.topMargin = dp(8)
         information.addView(title, titleParams)
+        introRow.setPadding(0, dp(2), 0, dp(2))
         introText.setLineSpacing(dp(8).toFloat(), 1f)
         introText.maxLines = 1
         introText.ellipsize = TextUtils.TruncateAt.END
@@ -170,7 +171,7 @@ internal class PortraitImmersiveHome(
         metadataParams.topMargin = dp(8)
         information.addView(metadata, metadataParams)
         val actions = PortraitUi.row(activity)
-        actions.gravity = Gravity.TOP
+        actions.gravity = Gravity.CENTER_VERTICAL
         val watch = PortraitUi.row(activity)
         watch.gravity = Gravity.CENTER
         watch.background = PortraitStyle.selectable(activity, Color.argb(28, 255, 255, 255), 12,
