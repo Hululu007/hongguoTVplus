@@ -41,10 +41,10 @@ internal class PortraitImmersiveHome(
     private val header = FrameLayout(activity)
     private val channelTabs = ArrayList<FeedChannelTab>()
     private val information = PortraitUi.column(activity)
-    private val status = PortraitUi.text(activity, "正在准备剧集…", 11f, Color.WHITE)
     private val title = PortraitUi.text(activity, "", 16f, Color.WHITE)
     private val metadata = PortraitUi.row(activity)
     private val continueLabel = PortraitUi.text(activity, "继续观看", 14f, Color.WHITE)
+    private val favoriteButton = ImageView(activity)
     private val paused = ImageView(activity)
     private val message = PortraitUi.text(activity, "正在加载推荐…", 14f, Color.WHITE)
     private val swipeHint = PortraitUi.text(activity, "⌃  上滑，发现下一部", 12f, Color.WHITE)
@@ -131,12 +131,6 @@ internal class PortraitImmersiveHome(
 
     private fun buildInformation() {
         information.setPadding(dp(16), 0, dp(16), 0)
-        status.maxLines = 2
-        status.setPadding(dp(10), dp(5), dp(10), dp(5))
-        status.background = PortraitStyle.shape(activity, Color.argb(145, 5, 14, 13), 14,
-            Color.argb(100, 100, 135, 108))
-        val statusParams = LinearLayout.LayoutParams(-2, -2)
-        information.addView(status, statusParams)
         title.setTypeface(null, Typeface.BOLD)
         title.maxLines = 1
         title.ellipsize = TextUtils.TruncateAt.END
@@ -145,9 +139,8 @@ internal class PortraitImmersiveHome(
         title.contentDescription = "查看剧集详情"
         title.isFocusable = true
         title.setOnClickListener(this)
-        val chevron = activity.getDrawable(R.drawable.ic_chevron_right)
-        chevron?.setTint(Color.WHITE)
-        chevron?.setBounds(0, 0, dp(8), dp(16))
+        val chevron = activity.getDrawable(R.drawable.ic_phone_feed_chevron)
+        chevron?.setBounds(0, 0, dp(8), dp(14))
         title.setCompoundDrawables(null, null, chevron, null)
         title.compoundDrawablePadding = dp(4)
         val titleParams = LinearLayout.LayoutParams(-2, -2)
@@ -177,17 +170,15 @@ internal class PortraitImmersiveHome(
         labelParams.leftMargin = dp(6)
         watch.addView(continueLabel, labelParams)
         actions.addView(watch, LinearLayout.LayoutParams(0, dp(44), 1f))
-        val details = PortraitUi.text(activity, "详情  ›", 13f, Color.WHITE)
-        details.gravity = Gravity.CENTER
-        details.setTypeface(null, Typeface.BOLD)
-        details.background = PortraitStyle.selectable(activity, Color.argb(145, 12, 21, 17), 12,
-            Color.argb(65, 255, 255, 255))
-        details.tag = "detail"
-        details.isFocusable = true
-        details.setOnClickListener(this)
-        val detailParams = LinearLayout.LayoutParams(dp(80), dp(44))
-        detailParams.leftMargin = dp(10)
-        actions.addView(details, detailParams)
+        favoriteButton.setPadding(dp(10), dp(10), dp(10), dp(10))
+        favoriteButton.background = PortraitStyle.selectable(activity, Color.TRANSPARENT, 22)
+        favoriteButton.tag = "favorite"
+        favoriteButton.isFocusable = true
+        favoriteButton.setOnClickListener(this)
+        updateFavoriteButton()
+        val favoriteParams = LinearLayout.LayoutParams(dp(44), dp(44))
+        favoriteParams.leftMargin = dp(8)
+        actions.addView(favoriteButton, favoriteParams)
         val actionParams = LinearLayout.LayoutParams(-1, dp(44))
         actionParams.topMargin = dp(14)
         information.addView(actions, actionParams)
@@ -384,13 +375,13 @@ internal class PortraitImmersiveHome(
             }
             selectedId = series.id
             previewState = null
-            status.text = "正在准备剧集…"
             title.text = series.title
             updateMetadata(series)
             continueLabel.text = "继续观看"
             progress.progress = 0
             paused.visibility = View.GONE
         }
+        updateFavoriteButton(series)
         // 目标页确定后即可静音准备媒体，落稳时只恢复播放，不再从头取址。
         if (!settled) playback.setScrolling(true)
         playback.select(series)
@@ -456,32 +447,22 @@ internal class PortraitImmersiveHome(
         previewState = state
         attachPlayers()
         val number = state.episodeIndex + 1
-        status.text = when {
-            state.failed -> "播放暂不可用，轻点画面重试"
-            state.ended -> "第${number}集已看完"
-            state.buffering -> "正在缓冲 · 第${number}集"
-            state.showCover -> "正在准备剧集…"
-            state.playing -> "正在播放 · 第${number}集"
-            else -> "已暂停 · 第${number}集"
-        }
         val series = items.getOrNull(pager.currentItem)
         if (series != null) {
             title.text = series.title
-            updateMetadata(series, state.episodeCount)
+            updateMetadata(series)
         }
         val next = if (state.ended && number < state.episodeCount) number + 1 else number
         continueLabel.text = "继续观看 · 第${next}集"
         updatePausedButton()
     }
 
-    /** 参照官方推荐流：题材用独立圆角标签，总集数单独显示。 */
-    private fun updateMetadata(series: Series, episodeCount: Int = 0) {
+    /** 题材保留独立圆角标签，刷剧页不展示总集数。 */
+    private fun updateMetadata(series: Series) {
         val labels = series.tags.split('·', '、', '，', ',', '|', '｜')
             .map(String::trim).filter(String::isNotEmpty).distinct().take(3)
-        val count = if (episodeCount > 0) "全${episodeCount}集" else series.badge
-        val content = labels to count
-        if (metadata.tag == content) return
-        metadata.tag = content
+        if (metadata.tag == labels) return
+        metadata.tag = labels
         metadata.removeAllViews()
         for (label in labels) {
             val chip = PortraitUi.text(activity, label, 12f, Color.WHITE)
@@ -493,15 +474,29 @@ internal class PortraitImmersiveHome(
             if (metadata.childCount > 0) params.marginStart = dp(6)
             metadata.addView(chip, params)
         }
-        if (count.isNotBlank()) {
-            val countLabel = PortraitUi.text(activity, count, 12f, Color.argb(179, 255, 255, 255))
-            countLabel.maxLines = 1
-            countLabel.ellipsize = TextUtils.TruncateAt.END
-            val params = LinearLayout.LayoutParams(-2, -2)
-            if (metadata.childCount > 0) params.marginStart = dp(8)
-            metadata.addView(countLabel, params)
-        }
         metadata.visibility = if (metadata.childCount > 0) View.VISIBLE else View.GONE
+    }
+
+    /** 与详情播放页使用相同的爱心资源、收藏颜色与本机收藏状态。 */
+    private fun updateFavoriteButton(series: Series? = items.getOrNull(pager.currentItem)) {
+        val saved = series != null && activity.phoneLibrary.favorite(series.id)
+        favoriteButton.setImageResource(if (saved) R.drawable.ic_favorite else R.drawable.ic_favorite_border)
+        favoriteButton.setColorFilter(if (saved) 0xFFFF4D67.toInt() else Color.WHITE)
+        favoriteButton.isSelected = saved
+        favoriteButton.isEnabled = series != null
+        favoriteButton.contentDescription = if (saved) "取消收藏" else "收藏"
+    }
+
+    private fun toggleFavorite() {
+        val series = items.getOrNull(pager.currentItem) ?: return
+        activity.phoneFavoriteMonitor.stop()
+        val saved = activity.phoneLibrary.toggle(series)
+        val count = previewState?.takeIf { it.seriesId == series.id }?.episodeCount ?: 0
+        if (saved && count > 0) {
+            activity.phoneLibrary.observeFavorite(series.id, count, System.currentTimeMillis(), acknowledge = true)
+        }
+        updateFavoriteButton(series)
+        PhoneUi.toast(activity, if (saved) "已收藏" else "已取消收藏")
     }
 
     /** 切页临时停播不显示按钮，只在页面静止且确实暂停时显示。 */
@@ -532,6 +527,7 @@ internal class PortraitImmersiveHome(
             "search" -> activity.switchPhoneTab("search")
             "retry" -> activity.retryRecommendationsPhone()
             "watch" -> continueWatching()
+            "favorite" -> toggleFavorite()
             "detail" -> {
                 val series = items.getOrNull(pager.currentItem) ?: return
                 activity.openDetailPhone(series)
@@ -549,6 +545,7 @@ internal class PortraitImmersiveHome(
         playback.setActive(next && isShown && isAttachedToWindow && items.isNotEmpty())
         updatePausedButton()
         if (next) {
+            updateFavoriteButton()
             postDelayed(this, 500)
             showSwipeHint()
         } else {
