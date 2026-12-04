@@ -100,7 +100,8 @@ class PortraitPages(
             empty.visibility = if (items.isEmpty() && problem.isBlank()) View.VISIBLE else View.GONE
             error.text = problem
             error.visibility = if (problem.isNotBlank()) View.VISIBLE else View.GONE
-            adapter.submitItems(items, !loading && problem.isBlank() && activity.recommendationHasMorePhone)
+            adapter.submitItems(items, !loading && problem.isBlank() && activity.recommendationHasMorePhone,
+                loadingMore = loading && !activity.homeFeedRefreshingPhone && items.isNotEmpty())
         }
     }
 

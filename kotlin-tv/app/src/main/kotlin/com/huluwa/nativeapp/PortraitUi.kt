@@ -4,6 +4,7 @@ package com.huluwa.nativeapp
 import android.app.Activity
 import android.app.ActivityManager
 import android.content.Context
+import android.content.res.ColorStateList
 import android.graphics.Color
 import android.graphics.Typeface
 import android.os.SystemClock
@@ -17,6 +18,7 @@ import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.PopupMenu
+import android.widget.ProgressBar
 import android.widget.TextView
 import androidx.core.widget.NestedScrollView
 import androidx.recyclerview.widget.AsyncListDiffer
@@ -208,7 +210,13 @@ object PortraitUi {
         private val loadAheadScreens: Int = 0,
         private val itemLimit: Int? = PHONE_LIST_LIMIT,
     ) : RecyclerView.Adapter<RecyclerView.ViewHolder>() {
-        private data class Cell(val series: Series?, val favorite: Boolean = false, val rank: Int = 0, val finished: Boolean = false)
+        private data class Cell(
+            val series: Series?,
+            val favorite: Boolean = false,
+            val rank: Int = 0,
+            val finished: Boolean = false,
+            val loading: Boolean = false,
+        )
         private val stableIds = mutableMapOf<String, Long>()
         private var nextStableId = 0L
         private var submitted = emptyList<Cell>()
@@ -224,7 +232,8 @@ object PortraitUi {
                 // CDN 临时签名轮换不是封面变化，不能让 DiffUtil 把卡片重新绑定一遍。
                 return a?.title == b?.title && a?.badge == b?.badge && a?.release == b?.release &&
                     activity.phoneCoverIdentity(a?.cover.orEmpty()) == activity.phoneCoverIdentity(b?.cover.orEmpty()) &&
-                    before.favorite == after.favorite && before.rank == after.rank && before.finished == after.finished
+                    before.favorite == after.favorite && before.rank == after.rank && before.finished == after.finished &&
+                    before.loading == after.loading
             }
         })
 
@@ -234,11 +243,13 @@ object PortraitUi {
         } ?: -1L
 
         /** 收藏与排名随不可变条目一起交给后台计算，旧结果由 AsyncListDiffer 自动丢弃。 */
-        fun submitItems(next: List<Series>, nextHasMore: Boolean) {
+        fun submitItems(next: List<Series>, nextHasMore: Boolean, loadingMore: Boolean = false) {
             val retained = next.toList()
             val cells = retained.mapIndexed { index, series ->
                 Cell(series, activity.phoneLibrary.favorite(series.id), if (ranked) index + 1 else 0)
             } + when {
+                // 分页期间保留底部占位，让转圈持续到当前批次完成。
+                loadingMore && more != null -> listOf(Cell(null, loading = true))
                 more != null && itemLimit != null && retained.size >= itemLimit -> listOf(Cell(null, finished = true))
                 nextHasMore && more != null -> listOf(Cell(null))
                 else -> emptyList()
@@ -259,6 +270,8 @@ object PortraitUi {
             var cover = ""
         }
 
+        private class FooterHolder(view: View, val spinner: ProgressBar, val label: TextView) : RecyclerView.ViewHolder(view)
+
         override fun onViewRecycled(holder: RecyclerView.ViewHolder) {
             if (holder is Holder) {
                 activity.recyclePhoneCover(holder.card.image)
@@ -274,11 +287,21 @@ object PortraitUi {
 
         override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): RecyclerView.ViewHolder {
             if (viewType == 1) {
-                val frame = FrameLayout(activity)
-                frame.layoutParams = RecyclerView.LayoutParams(-1, -2).apply { bottomMargin = dp(activity, 12) }
-                val label = text(activity, "", 13f, PortraitStyle.muted).apply { gravity = Gravity.CENTER; setPadding(0, dp(activity, 14), 0, dp(activity, 14)) }
-                frame.addView(label, FrameLayout.LayoutParams(-1, -2, Gravity.CENTER))
-                return object : RecyclerView.ViewHolder(frame) {}
+                val content = row(activity).apply {
+                    gravity = Gravity.CENTER
+                    setPadding(0, dp(activity, 14), 0, dp(activity, 14))
+                    layoutParams = RecyclerView.LayoutParams(-1, -2).apply { bottomMargin = dp(activity, 12) }
+                }
+                val spinner = ProgressBar(activity, null, android.R.attr.progressBarStyleSmall).apply {
+                    isIndeterminate = true
+                    indeterminateTintList = ColorStateList.valueOf(PortraitStyle.muted)
+                    importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+                    visibility = View.GONE
+                }
+                content.addView(spinner, lp(dp(activity, 18), dp(activity, 18)).apply { marginEnd = dp(activity, 8) })
+                val label = text(activity, "", 13f, PortraitStyle.muted).apply { gravity = Gravity.CENTER }
+                content.addView(label, lp(-2, -2))
+                return FooterHolder(content, spinner, label)
             }
             val card = PosterCard(activity).apply { background = PortraitStyle.selectable(activity, Color.TRANSPARENT, radius = 6) }
             card.layoutParams = RecyclerView.LayoutParams(-1, -2).apply {
@@ -292,10 +315,16 @@ object PortraitUi {
 
         override fun onBindViewHolder(holder: RecyclerView.ViewHolder, position: Int) {
             if (getItemViewType(position) == 1) {
-                val label = (holder.itemView as FrameLayout).getChildAt(0) as TextView
-                val finished = differ.currentList[position].finished
-                label.text = if (finished) "本轮内容已加载完，下拉刷新换一批" else "加载更多…"
-                holder.itemView.setOnClickListener(if (finished) null else View.OnClickListener { more?.invoke() })
+                val footer = holder as FooterHolder
+                val cell = differ.currentList[position]
+                footer.label.text = when {
+                    cell.finished -> "本轮内容已加载完，下拉刷新换一批"
+                    cell.loading -> "正在加载…"
+                    else -> "加载更多…"
+                }
+                // 原生进度控件随可见性启动和停止动画，离页后不会继续转圈。
+                footer.spinner.visibility = if (cell.loading) View.VISIBLE else View.GONE
+                footer.itemView.setOnClickListener(if (cell.finished || cell.loading) null else View.OnClickListener { more?.invoke() })
                 return
             }
             val card = (holder as Holder).card
@@ -377,7 +406,7 @@ object PortraitUi {
         private fun checkLoadMore() {
             val view = recycler ?: return
             val last = differ.currentList.lastOrNull() ?: return
-            if (!view.isShown || more == null || last.series != null || last.finished) return
+            if (!view.isShown || more == null || last.series != null || last.finished || last.loading) return
             val remaining = view.computeVerticalScrollRange() - view.computeVerticalScrollOffset() - view.computeVerticalScrollExtent()
             if (remaining <= maxOf(dp(activity, 240), view.height * loadAheadScreens)) more()
         }
