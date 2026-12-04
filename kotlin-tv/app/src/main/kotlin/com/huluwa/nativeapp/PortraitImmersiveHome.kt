@@ -30,6 +30,11 @@ internal class PortraitImmersiveHome(
 ) : FrameLayout(activity), View.OnClickListener, Runnable, Closeable {
     private val scaffold = PortraitUi.scaffold(activity, "home", ::selectTab, immersive = true)
     private val stage = FrameLayout(activity)
+    private val renderLayer = FrameLayout(activity)
+    private class RenderSlot(val container: FrameLayout, var state: TvHomePlayback.RenderView)
+    private val renderSlots = LinkedHashMap<PlayerView, RenderSlot>()
+    private var renderPosition = 0f
+    private var feedDirection = 1
     private val pager = ViewPager2(activity)
     private val adapter = FeedAdapter()
     private val pageChanges = PageChanges()
@@ -46,7 +51,8 @@ internal class PortraitImmersiveHome(
     private val progress = ProgressBar(activity, null, android.R.attr.progressBarStyleHorizontal)
     private val hideHint = Runnable(::hideSwipeHint)
     private val playback = TvHomePlayback(activity, ::repository, ::quality, ::speed, ::autoNext,
-        ::initialProgress, ::onPreviewState, ::onAspectRatio, ::setKeepScreenOn, ::upcoming, advanceCompleted = false)
+        ::initialProgress, ::onPreviewState, ::onAspectRatio, ::setKeepScreenOn, ::upcoming,
+        advanceCompleted = false, preRenderEnabled = true, renderViewsChanged = ::onRenderViewsChanged)
     private var items: List<Series> = emptyList()
     private var historyPrefix: List<Series> = emptyList()
     private val viewedSeriesIds = LinkedHashSet<String>()
@@ -55,6 +61,7 @@ internal class PortraitImmersiveHome(
     private var activeChannel = activity.homeFeedChannelPhone
     private var headerRefreshing = false
     private var selectedId = ""
+    private var settledId = ""
     private var previewState: TvHomePlayback.State? = null
     private var active = false
     private var closed = false
@@ -68,7 +75,9 @@ internal class PortraitImmersiveHome(
         pager.adapter = adapter
         pager.registerOnPageChangeCallback(pageChanges)
         recycler().itemAnimator = null
+        stage.addView(renderLayer, LayoutParams(-1, -1))
         stage.addView(pager, LayoutParams(-1, -1))
+        renderLayer.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> positionRenderViews() }
         addGradient(true)
         addGradient(false)
         buildHeader()
@@ -258,6 +267,9 @@ internal class PortraitImmersiveHome(
         viewedSeriesIds.clear()
         pageDragged = false
         selectedId = ""
+        settledId = ""
+        renderPosition = 0f
+        feedDirection = 1
         previewState = null
         cancelRefresh()
         playback.setActive(false)
@@ -356,12 +368,20 @@ internal class PortraitImmersiveHome(
     }
 
     private fun selectCurrentPage() {
-        if (closed || pager.scrollState != ViewPager2.SCROLL_STATE_IDLE) return
+        if (closed || pager.scrollState == ViewPager2.SCROLL_STATE_DRAGGING) return
         val series = items.getOrNull(pager.currentItem) ?: return
-        val loadMore = selectedId != series.id || pageDragged
-        pageDragged = false
-        viewedSeriesIds.add(series.id)
+        val settled = pager.scrollState == ViewPager2.SCROLL_STATE_IDLE
+        val loadMore = settled && (settledId != series.id || pageDragged)
+        if (settled) {
+            settledId = series.id
+            pageDragged = false
+            viewedSeriesIds.add(series.id)
+        }
         if (selectedId != series.id || previewState?.seriesId != series.id) {
+            val previousIndex = items.indexOfFirst { it.id == selectedId }
+            if (previousIndex >= 0 && previousIndex != pager.currentItem) {
+                feedDirection = if (pager.currentItem > previousIndex) 1 else -1
+            }
             selectedId = series.id
             previewState = null
             status.text = "正在准备剧集…"
@@ -371,33 +391,70 @@ internal class PortraitImmersiveHome(
             progress.progress = 0
             paused.visibility = View.GONE
         }
+        // 目标页确定后即可静音准备媒体，落稳时只恢复播放，不再从头取址。
+        if (!settled) playback.setScrolling(true)
         playback.select(series)
-        attachPlayer()
+        attachPlayers()
         playback.setActive(active && isShown && isAttachedToWindow)
+        if (settled) playback.setScrolling(false)
         updatePausedButton()
         // 官方 z → m2 由真实选页触发预加载；同一项的数据更新不会自动补空页或重复页。
         if (loadMore && active && pager.currentItem >= items.size - 4 && activity.recommendationHasMorePhone) {
             activity.loadMorePhone()
         }
-        showSwipeHint()
+        if (settled) showSwipeHint()
     }
 
-    private fun attachPlayer() {
-        val holder = recycler().findViewHolderForAdapterPosition(pager.currentItem) as? FeedHolder ?: return
-        val page = holder.page
-        if (page.seriesId != selectedId) return
-        val view = playback.view
-        if (view.parent !== page.video) {
-            (view.parent as? ViewGroup)?.removeView(view)
-            page.video.addView(view, LayoutParams(-1, -1))
+    private fun onRenderViewsChanged() {
+        if (!closed) post(::attachPlayers)
+    }
+
+    /** 渲染视图固定挂载；预渲染先在当前画面后完成，再随对应页面一起滑动。 */
+    private fun attachPlayers() {
+        if (closed) return
+        val states = playback.renderViews()
+        val outputs = states.map { it.view }.toSet()
+        val stale = renderSlots.keys.filter { it !in outputs }
+        for (output in stale) {
+            val slot = renderSlots.remove(output) ?: continue
+            slot.container.removeView(output)
+            renderLayer.removeView(slot.container)
         }
-        page.cover.visibility = if (previewState?.showCover != false) View.VISIBLE else View.GONE
+        for (state in states) {
+            val slot = renderSlots[state.view] ?: RenderSlot(FrameLayout(activity), state).also {
+                (state.view.parent as? ViewGroup)?.removeView(state.view)
+                it.container.addView(state.view, LayoutParams(-1, -1))
+                renderLayer.addView(it.container, 0, LayoutParams(-1, -1))
+                renderSlots[state.view] = it
+            }
+            slot.state = state
+            if (state.current) slot.container.bringToFront()
+        }
+        positionRenderViews()
+        val list = recycler()
+        for (index in 0 until list.childCount) {
+            val holder = list.getChildViewHolder(list.getChildAt(index)) as? FeedHolder ?: continue
+            holder.page.updateCover()
+        }
+    }
+
+    private fun positionRenderViews() {
+        val height = renderLayer.height.toFloat()
+        for (slot in renderSlots.values) {
+            val state = slot.state
+            val index = items.indexOfFirst { it.id == state.seriesId }
+            slot.container.visibility = if (index >= 0) View.VISIBLE else View.INVISIBLE
+            // 备用纹理必须先在可绘制区域获得真实输出窗口；极低透明度避免横版画面边缘漏出备用画面。
+            val preparing = !state.current && !state.rendered
+            slot.container.alpha = if (preparing) .001f else 1f
+            slot.container.translationY = if (preparing) 0f else (index - renderPosition) * height
+        }
     }
 
     private fun onPreviewState(state: TvHomePlayback.State) {
         if (state.seriesId != selectedId) return
         previewState = state
-        attachPlayer()
+        attachPlayers()
         val number = state.episodeIndex + 1
         status.text = when {
             state.failed -> "播放暂不可用，轻点画面重试"
@@ -488,7 +545,8 @@ internal class PortraitImmersiveHome(
         active = next
         updateHeader(headerRefreshing)
         removeCallbacks(this)
-        playback.setActive(next && isShown && isAttachedToWindow && pager.scrollState == ViewPager2.SCROLL_STATE_IDLE && items.isNotEmpty())
+        if (next) playback.setScrolling(pager.scrollState != ViewPager2.SCROLL_STATE_IDLE)
+        playback.setActive(next && isShown && isAttachedToWindow && items.isNotEmpty())
         updatePausedButton()
         if (next) {
             postDelayed(this, 500)
@@ -522,6 +580,7 @@ internal class PortraitImmersiveHome(
     override fun onDetachedFromWindow() {
         setActive(false)
         playback.releaseDecoder()
+        clearRenderViews()
         super.onDetachedFromWindow()
     }
 
@@ -533,6 +592,13 @@ internal class PortraitImmersiveHome(
         removeCallbacks(hideHint)
         pager.unregisterOnPageChangeCallback(pageChanges)
         playback.close()
+        clearRenderViews()
+    }
+
+    private fun clearRenderViews() {
+        for (slot in renderSlots.values) slot.container.removeAllViews()
+        renderLayer.removeAllViews()
+        renderSlots.clear()
     }
 
     private fun dp(value: Int): Int {
@@ -577,9 +643,9 @@ internal class PortraitImmersiveHome(
 
     private fun upcoming(): List<Triple<Series, String?, Int>> {
         val result = ArrayList<Triple<Series, String?, Int>>()
-        val first = pager.currentItem + 1
-        for (index in first until minOf(first + 3, items.size)) {
-            result.add(Triple(items[index], null, 0))
+        for (distance in 1..3) {
+            val series = items.getOrNull(pager.currentItem + distance * feedDirection) ?: break
+            result.add(Triple(series, null, 0))
         }
         return result
     }
@@ -649,17 +715,23 @@ internal class PortraitImmersiveHome(
     }
 
     private inner class PageChanges : ViewPager2.OnPageChangeCallback() {
+        override fun onPageScrolled(position: Int, positionOffset: Float, positionOffsetPixels: Int) {
+            renderPosition = position + positionOffset
+            positionRenderViews()
+        }
+
         override fun onPageScrollStateChanged(state: Int) {
             if (state == ViewPager2.SCROLL_STATE_DRAGGING) pageDragged = true
             if (state == ViewPager2.SCROLL_STATE_IDLE) selectCurrentPage()
             else {
                 paused.visibility = View.GONE
-                playback.setActive(false)
+                playback.setScrolling(true)
+                if (state == ViewPager2.SCROLL_STATE_SETTLING) selectCurrentPage()
             }
         }
 
         override fun onPageSelected(position: Int) {
-            if (pager.scrollState == ViewPager2.SCROLL_STATE_IDLE) post(::selectCurrentPage)
+            if (pager.scrollState != ViewPager2.SCROLL_STATE_DRAGGING) post(::selectCurrentPage)
         }
     }
 
@@ -679,7 +751,7 @@ internal class PortraitImmersiveHome(
         }
 
         override fun onViewAttachedToWindow(holder: FeedHolder) {
-            if (holder.page.seriesId == selectedId) attachPlayer()
+            attachPlayers()
         }
 
         override fun onViewRecycled(holder: FeedHolder) {
@@ -690,14 +762,12 @@ internal class PortraitImmersiveHome(
     private class FeedHolder(val page: FeedPage) : RecyclerView.ViewHolder(page)
 
     private inner class FeedPage : FrameLayout(activity) {
-        val video = FrameLayout(activity)
         val cover = ImageView(activity)
         var seriesId = ""
             private set
 
         init {
-            setBackgroundColor(Color.BLACK)
-            addView(video, LayoutParams(-1, -1))
+            setBackgroundColor(Color.TRANSPARENT)
             cover.scaleType = ImageView.ScaleType.CENTER_CROP
             cover.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
             addView(cover, LayoutParams(-1, -1))
@@ -708,8 +778,14 @@ internal class PortraitImmersiveHome(
         fun bind(series: Series) {
             seriesId = series.id
             activity.updatePhoneCover(cover, series.cover)
-            cover.visibility = if (series.id == selectedId && previewState?.showCover == false) View.GONE else View.VISIBLE
+            updateCover()
             contentDescription = "${series.title}，轻点暂停或继续，上下滑动切换短剧"
+        }
+
+        fun updateCover() {
+            val rendered = playback.hasRenderedFrame(seriesId) &&
+                (seriesId != selectedId || previewState?.showCover == false)
+            cover.visibility = if (rendered) View.GONE else View.VISIBLE
         }
     }
 }
