@@ -7239,8 +7239,8 @@ class MainActivity: Activity() {
         }
         if(phoneRecommendationCacheReady) return
         phoneRecommendationItems=library.cachedRecommendations(repository.feedAccount,mode,channel)
-        // 刷剧先展示缓存，同时重新建立当前频道的分页会话，后续上滑仍能加载更多。
-        phoneRecommendationStarted=phoneRecommendationItems.isNotEmpty() && mode==PortraitHomeMode.POSTERS
+        // 落盘缓存只有展示数据，两种模式都需要重新请求以建立本次分页会话。
+        phoneRecommendationStarted=false
         phoneRecommendationCacheReady=true
     }
 
@@ -7336,12 +7336,12 @@ class MainActivity: Activity() {
             phoneRecommendationItems=unique
             phoneRecommendationCursor=result.cursor
         } else {
-            phoneRecommendationItems=unique.take(PortraitUi.PHONE_LIST_LIMIT)
-            phoneRecommendationCursor=when {
-                phoneRecommendationItems.size>=PortraitUi.PHONE_LIST_LIMIT -> null
-                finished && more && phoneRecommendationItems.size==previous.size -> null
-                keepPosterCursor -> previousCursor
-                else -> result.cursor
+            // 首页按服务端游标继续分页，不因本地条数或重复批次丢弃续页位置。
+            phoneRecommendationItems=unique
+            phoneRecommendationCursor=if(keepPosterCursor) previousCursor else result.cursor
+            if(finished && more && unique.size==previous.size && phoneRecommendationCursor!=null) {
+                // 连续取页仍没有新作品时暂停自动预加载，保留点击续页入口，避免空转请求。
+                phoneRecommendationError="本批推荐暂无新内容，点此继续加载"
             }
             phonePosterRecommendationRetries=0
         }
@@ -7464,9 +7464,9 @@ class MainActivity: Activity() {
                 materials=(history.takeLast(10)+candidates).distinct(),
                 firstScreenImpressionGids=phoneRecommendationContext?.firstScreenImpressionGids.orEmpty())
         } else null
-        // 海报刷新只把新推荐前插，沿用原来的续页位置，避免回到首批反复取数。
+        // 海报刷新有有效旧游标时才沿用续页位置；缓存恢复或末页刷新采用新游标。
         val keepPosterCursor=phoneRecommendationKey.mode==PortraitHomeMode.POSTERS && !more &&
-            phoneRecommendationStarted && phoneRecommendationError.isBlank()
+            phoneRecommendationCursor!=null && phoneRecommendationError.isBlank()
         val request=PhoneRecommendationRequest(phoneRecommendationKey,repository.feedAccount,phoneRecommendationItems,
             phoneRecommendationCursor,keepPosterCursor,cursor,requestContext,more,refresh,generation)
         phoneRecommendationError=""; phoneRecommendationFailedMore=more

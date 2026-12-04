@@ -449,8 +449,8 @@ open class ContentRepository(
             }
             val previous = batch
             val items = (previous?.items.orEmpty() + page.items).distinctBy { it.id }
-            val repeated = previous != null && page.items.isNotEmpty() && items.size == previous.items.size
-            val result = RecommendationPage(items, if (repeated) null else page.cursor,
+            // 重复页仍沿服务端游标推进，由四页上限约束本批请求次数。
+            val result = RecommendationPage(items, page.cursor,
                 listOfNotNull(previous?.diagnostic, page.diagnostic).joinToString("; "))
             batch = result
             next = result.cursor

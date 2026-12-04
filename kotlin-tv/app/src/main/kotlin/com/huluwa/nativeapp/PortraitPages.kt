@@ -70,7 +70,7 @@ class PortraitPages(
         val empty = PortraitUi.emptyHint(activity, "正在加载推荐…")
         body.addView(empty, lp())
         val adapter = PortraitUi.PosterGrid(activity, loadCover, { series, cover -> activity.openDetailPhone(series, cover = cover) },
-            { activity.loadMorePhone() }, loadAheadScreens = 2)
+            { activity.loadMorePhone() }, loadAheadScreens = 2, itemLimit = null)
         page.addGrid(adapter)
         val error = text("", 14f, PortraitStyle.muted).apply {
             gravity = Gravity.CENTER

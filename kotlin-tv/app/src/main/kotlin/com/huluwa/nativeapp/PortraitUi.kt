@@ -206,6 +206,7 @@ object PortraitUi {
         private val more: (() -> Unit)?,
         private val ranked: Boolean = false,
         private val loadAheadScreens: Int = 0,
+        private val itemLimit: Int? = PHONE_LIST_LIMIT,
     ) : RecyclerView.Adapter<RecyclerView.ViewHolder>() {
         private data class Cell(val series: Series?, val favorite: Boolean = false, val rank: Int = 0, val finished: Boolean = false)
         private val stableIds = mutableMapOf<String, Long>()
@@ -238,7 +239,7 @@ object PortraitUi {
             val cells = retained.mapIndexed { index, series ->
                 Cell(series, activity.phoneLibrary.favorite(series.id), if (ranked) index + 1 else 0)
             } + when {
-                more != null && retained.size >= PHONE_LIST_LIMIT -> listOf(Cell(null, finished = true))
+                more != null && itemLimit != null && retained.size >= itemLimit -> listOf(Cell(null, finished = true))
                 nextHasMore && more != null -> listOf(Cell(null))
                 else -> emptyList()
             }
