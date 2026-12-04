@@ -8,6 +8,7 @@ import android.text.TextUtils
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
+import android.view.animation.AnimationUtils
 import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
@@ -98,14 +99,17 @@ internal class PortraitImmersiveHome(
     }
 
     private fun buildHeader() {
-        header.setPadding(dp(12), dp(6), dp(8), 0)
+        header.setPadding(dp(20), dp(4), dp(8), 0)
         for (channel in listOf(HomeFeedChannel.COMIC, HomeFeedChannel.HUMAN, HomeFeedChannel.RECOMMEND)) {
             val tab = FeedChannelTab(channel)
             channelTabs.add(tab)
-            header.addView(tab, LinearLayout.LayoutParams(0, dp(48), 1f))
+            val params = LinearLayout.LayoutParams(-2, dp(48))
+            if (channel != HomeFeedChannel.RECOMMEND) params.marginEnd = dp(20)
+            header.addView(tab, params)
         }
+        header.addView(View(activity), LinearLayout.LayoutParams(0, 1, 1f))
         header.addView(iconButton(R.drawable.ic_search, "搜索", "search"), LinearLayout.LayoutParams(dp(44), dp(44)))
-        stage.addView(header, LayoutParams(-1, dp(60), Gravity.TOP))
+        stage.addView(header, LayoutParams(-1, dp(52), Gravity.TOP))
         updateHeader(false)
     }
 
@@ -579,48 +583,58 @@ internal class PortraitImmersiveHome(
     }
 
     private inner class FeedChannelTab(val channel: HomeFeedChannel) : FrameLayout(activity) {
-        private val label = PortraitUi.text(activity, channel.label, 18f, Color.WHITE)
-        private val loading = ProgressBar(activity, null, android.R.attr.progressBarStyleSmall)
-        private val underline = View(activity)
+        private val label = PortraitUi.text(activity, channel.label, 16f, Color.WHITE)
+        private val loading = ImageView(activity)
+        private val refreshAnimation = AnimationUtils.loadAnimation(activity, R.anim.phone_feed_refresh)
 
         init {
             background = PortraitStyle.selectable(activity, Color.TRANSPARENT, 12)
+            minimumWidth = dp(44)
             tag = channel
             isFocusable = true
             setOnClickListener(this@PortraitImmersiveHome)
-            val content = PortraitUi.row(activity)
-            content.setPadding(dp(4), 0, dp(4), 0)
             label.gravity = Gravity.CENTER
             label.maxLines = 1
             label.ellipsize = TextUtils.TruncateAt.END
+            label.setTypeface(null, Typeface.BOLD)
             label.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
-            content.addView(label, LinearLayout.LayoutParams(0, -1, 1f))
-            loading.isIndeterminate = true
-            loading.indeterminateTintList = android.content.res.ColorStateList.valueOf(Color.WHITE)
+            val labelParams = LayoutParams(-2, -2, Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL)
+            labelParams.bottomMargin = dp(10)
+            addView(label, labelParams)
+            loading.setImageResource(R.drawable.ic_phone_feed_loading)
             loading.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
-            loading.visibility = View.INVISIBLE
-            val loadingParams = LinearLayout.LayoutParams(dp(14), dp(14))
-            loadingParams.leftMargin = dp(4)
-            content.addView(loading, loadingParams)
-            addView(content, LayoutParams(-1, dp(44)))
-            underline.background = PortraitStyle.shape(activity, Color.WHITE, 2)
-            val underlineParams = LayoutParams(dp(24), dp(3), Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL)
-            underlineParams.bottomMargin = dp(3)
-            addView(underline, underlineParams)
+            loading.visibility = View.GONE
+            val loadingParams = LayoutParams(dp(20), dp(20), Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL)
+            loadingParams.bottomMargin = dp(10)
+            addView(loading, loadingParams)
         }
 
         fun update(selected: Boolean, refreshing: Boolean) {
             isSelected = selected
-            label.setTypeface(null, if (selected) Typeface.BOLD else Typeface.NORMAL)
-            label.textSize = if (selected) 20f else 18f
-            label.setTextColor(if (selected) Color.WHITE else Color.argb(190, 255, 255, 255))
-            loading.visibility = if (selected && refreshing) View.VISIBLE else View.INVISIBLE
-            underline.visibility = if (selected) View.VISIBLE else View.INVISIBLE
+            label.textSize = if (selected) 24f else 16f
+            label.alpha = if (selected) 1f else .4f
+            val showLoading = selected && refreshing
+            // 官方刷新时用圆环替换频道文字，文字保留占位，避免相邻频道跳动。
+            label.visibility = if (showLoading) View.INVISIBLE else View.VISIBLE
+            loading.visibility = if (showLoading) View.VISIBLE else View.GONE
+            if (showLoading) {
+                if (loading.animation == null) loading.startAnimation(refreshAnimation)
+            } else loading.clearAnimation()
             contentDescription = when {
-                selected && refreshing -> "${channel.label}，已选中，正在刷新"
+                showLoading -> "${channel.label}，已选中，正在刷新"
                 selected -> "${channel.label}，已选中"
                 else -> channel.label
             }
+        }
+
+        override fun onAttachedToWindow() {
+            super.onAttachedToWindow()
+            if (loading.visibility == View.VISIBLE) loading.startAnimation(refreshAnimation)
+        }
+
+        override fun onDetachedFromWindow() {
+            loading.clearAnimation()
+            super.onDetachedFromWindow()
         }
     }
 
