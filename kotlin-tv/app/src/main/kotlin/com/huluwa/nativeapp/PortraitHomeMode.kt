@@ -13,10 +13,10 @@ import android.view.Gravity
 import android.view.View
 import android.widget.LinearLayout
 
-/** 首页展示方式独立于浅深色外观，旧版本默认保留海报模式。 */
+/** 首页展示方式独立于浅深色外观，未保存选择时默认使用刷剧模式。 */
 enum class PortraitHomeMode(val label: String, val summary: String) {
-    POSTERS("海报模式", "保留三列海报，点开后看剧"),
-    IMMERSIVE("刷剧模式", "打开即看，上下滑动换一部");
+    IMMERSIVE("刷剧模式", "打开即看，上下滑动换一部"),
+    POSTERS("海报模式", "保留三列海报，点开后看剧");
 
     companion object {
         fun current(): PortraitHomeMode {
@@ -24,7 +24,7 @@ enum class PortraitHomeMode(val label: String, val summary: String) {
             for (mode in entries) {
                 if (mode.name == stored) return mode
             }
-            return POSTERS
+            return IMMERSIVE
         }
     }
 }
