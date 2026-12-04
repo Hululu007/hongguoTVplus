@@ -42,6 +42,9 @@ internal class PortraitImmersiveHome(
     private val channelTabs = ArrayList<FeedChannelTab>()
     private val information = PortraitUi.column(activity)
     private val title = PortraitUi.text(activity, "", 18f, Color.WHITE)
+    private val introRow = PortraitUi.row(activity)
+    private val introText = PortraitUi.text(activity, "", 14f, Color.argb(184, 255, 255, 255))
+    private val introToggle = PortraitUi.text(activity, "展开", 14f, Color.WHITE)
     private val metadata = PortraitUi.row(activity)
     private val continueLabel = PortraitUi.text(activity, "继续观看", 13f, Color.WHITE)
     private val favoriteButton = ImageView(activity)
@@ -62,6 +65,8 @@ internal class PortraitImmersiveHome(
     private var headerRefreshing = false
     private var selectedId = ""
     private var settledId = ""
+    private var introSeriesId = ""
+    private var introExpanded = false
     private var previewState: TvHomePlayback.State? = null
     private var active = false
     private var closed = false
@@ -146,6 +151,19 @@ internal class PortraitImmersiveHome(
         val titleParams = LinearLayout.LayoutParams(-2, -2)
         titleParams.topMargin = dp(8)
         information.addView(title, titleParams)
+        introText.setLineSpacing(dp(8).toFloat(), 1f)
+        introText.maxLines = 1
+        introText.ellipsize = TextUtils.TruncateAt.END
+        introText.setPadding(0, dp(4), 0, dp(4))
+        introRow.addView(introText, LinearLayout.LayoutParams(0, -2, 1f))
+        introToggle.gravity = Gravity.CENTER
+        introToggle.setPadding(dp(8), 0, dp(8), 0)
+        introToggle.tag = "intro"
+        introToggle.isFocusable = true
+        introToggle.setOnClickListener(this)
+        introRow.addView(introToggle, LinearLayout.LayoutParams(-2, dp(32)))
+        introRow.visibility = View.GONE
+        information.addView(introRow, LinearLayout.LayoutParams(-1, -2))
         metadata.visibility = View.GONE
         val metadataParams = LinearLayout.LayoutParams(-1, -2)
         metadataParams.topMargin = dp(8)
@@ -259,6 +277,9 @@ internal class PortraitImmersiveHome(
         pageDragged = false
         selectedId = ""
         settledId = ""
+        introSeriesId = ""
+        introExpanded = false
+        introRow.visibility = View.GONE
         renderPosition = 0f
         feedDirection = 1
         previewState = null
@@ -376,6 +397,7 @@ internal class PortraitImmersiveHome(
             selectedId = series.id
             previewState = null
             title.text = series.title
+            updateIntroduction(series)
             updateMetadata(series)
             continueLabel.text = "继续观看"
             progress.progress = 0
@@ -450,6 +472,7 @@ internal class PortraitImmersiveHome(
         val series = items.getOrNull(pager.currentItem)
         if (series != null) {
             title.text = series.title
+            updateIntroduction(series)
             updateMetadata(series)
         }
         val next = if (state.ended && number < state.episodeCount) number + 1 else number
@@ -457,6 +480,25 @@ internal class PortraitImmersiveHome(
             "继续观看 · 第${next}集 · 总${state.episodeCount}集"
         } else "继续观看 · 第${next}集"
         updatePausedButton()
+    }
+
+    /** 简介沿用播放页的一行收起、四行展开样式，详情加载后从缓存补齐。 */
+    private fun updateIntroduction(series: Series) {
+        if (introSeriesId != series.id) {
+            introSeriesId = series.id
+            introExpanded = false
+        }
+        val description = source.cachedDetail(series.id)?.series?.description
+            ?.takeIf { it.isNotBlank() } ?: series.description
+        if (introText.text.toString() != description) introText.text = description
+        introRow.visibility = if (description.isBlank()) View.GONE else View.VISIBLE
+        updateIntroExpansion()
+    }
+
+    private fun updateIntroExpansion() {
+        introText.maxLines = if (introExpanded) 4 else 1
+        introToggle.text = if (introExpanded) "收起" else "展开"
+        introToggle.contentDescription = if (introExpanded) "收起简介" else "展开简介"
     }
 
     /** 题材保留独立圆角标签。 */
@@ -530,6 +572,10 @@ internal class PortraitImmersiveHome(
             "retry" -> activity.retryRecommendationsPhone()
             "watch" -> continueWatching()
             "favorite" -> toggleFavorite()
+            "intro" -> {
+                introExpanded = !introExpanded
+                updateIntroExpansion()
+            }
             "detail" -> {
                 val series = items.getOrNull(pager.currentItem) ?: return
                 activity.openDetailPhone(series)
