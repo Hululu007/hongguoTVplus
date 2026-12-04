@@ -7163,11 +7163,11 @@ class MainActivity: Activity() {
         if(!activityInitialized || !foreground || isFinishing || isDestroyed || !library.isLoaded || initialCatalogPending) return
         if(!phoneLayout() || resources.configuration.orientation!=android.content.res.Configuration.ORIENTATION_PORTRAIT) return
         if(screen!="catalog" || phoneTab!="home" || phoneDetailCollection || !hasWindowFocus()) return
-        if(StartupSettings.int("phoneHomeModePrompted")!=0 || TvDialog.topmostDialog()!=null) return
+        if(StartupSettings.int("phoneHomeModePromptedV2")!=0 || TvDialog.topmostDialog()!=null) return
         phoneHomeModePrompt=PortraitHomeModePicker(this).show().apply {
             setOnDismissListener { phoneHomeModePrompt=null }
         }
-        StartupSettings.set("phoneHomeModePrompted",1)
+        StartupSettings.set("phoneHomeModePromptedV2",1)
     }
 
     fun phoneSetHomeMode(mode: PortraitHomeMode) {
