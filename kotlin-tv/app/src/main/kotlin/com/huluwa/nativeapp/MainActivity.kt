@@ -6605,7 +6605,10 @@ class MainActivity: Activity() {
         initialCatalogPending=false
         // 页面就绪点：补弹先到的更新检查结果；结果晚于首屏时由发布即弹直接触发。
         if(foreground && !isDestroyed && !isFinishing) {
-            main.post { drainPendingUpdate() }
+            main.post {
+                drainPendingUpdate()
+                maybePromptPhoneHomeMode()
+            }
         }
     }
 
@@ -7151,6 +7154,20 @@ class MainActivity: Activity() {
 
     private fun updateImmersiveHomeActive() {
         phoneImmersiveHome?.setActive(foreground && hasWindowFocus() && immersiveHomePhone())
+    }
+
+    private var phoneHomeModePrompt: AlertDialog?=null
+
+    /** 首次显示竖版首页时提示一次；关闭或选定模式后均不再自动弹出。 */
+    private fun maybePromptPhoneHomeMode() {
+        if(!activityInitialized || !foreground || isFinishing || isDestroyed || !library.isLoaded || initialCatalogPending) return
+        if(!phoneLayout() || resources.configuration.orientation!=android.content.res.Configuration.ORIENTATION_PORTRAIT) return
+        if(screen!="catalog" || phoneTab!="home" || phoneDetailCollection || !hasWindowFocus()) return
+        if(StartupSettings.int("phoneHomeModePrompted")!=0 || TvDialog.topmostDialog()!=null) return
+        phoneHomeModePrompt=PortraitHomeModePicker(this).show().apply {
+            setOnDismissListener { phoneHomeModePrompt=null }
+        }
+        StartupSettings.set("phoneHomeModePrompted",1)
     }
 
     fun phoneSetHomeMode(mode: PortraitHomeMode) {
@@ -8787,6 +8804,9 @@ class MainActivity: Activity() {
         val previous=phoneConfiguration
         super.onConfigurationChanged(newConfig)
         phoneConfiguration=android.content.res.Configuration(newConfig)
+        if(!phoneLayout() || newConfig.orientation!=android.content.res.Configuration.ORIENTATION_PORTRAIT) {
+            phoneHomeModePrompt?.dismiss()
+        }
         val themeChanged=PortraitStyle.refresh(newConfig)
         if(themeChanged) retainedPhoneCatalogs.clear()
         val systemAppearanceChanged=previous!=null &&
@@ -8931,6 +8951,7 @@ class MainActivity: Activity() {
         // 拿到窗口焦点时补弹：发布即弹若发生在窗口无焦点期间，弹框可能无法展示。
         if(hasFocus && foreground && !isDestroyed) {
             drainPendingUpdate()
+            main.post { maybePromptPhoneHomeMode() }
         }
     }
     override fun onPause() {
@@ -8991,6 +9012,7 @@ class MainActivity: Activity() {
             suggestIo.shutdownNow(); pageIo.shutdownNow(); io.shutdownNow()
             super.onDestroy(); return
         }
+        phoneHomeModePrompt?.dismiss(); phoneHomeModePrompt=null
         phoneImmersiveHome?.close(); phoneImmersiveHome=null
         stopTvHomePlayback()
         playbackAlgorithms.removeListener(playbackAlgorithmListener)

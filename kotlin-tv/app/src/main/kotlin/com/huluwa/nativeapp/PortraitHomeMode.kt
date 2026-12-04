@@ -33,19 +33,21 @@ enum class PortraitHomeMode(val label: String, val summary: String) {
 internal class PortraitHomeModePicker(private val activity: MainActivity) : View.OnClickListener {
     private var dialog: AlertDialog? = null
 
-    fun show() {
+    fun show(): AlertDialog {
         val content = PortraitUi.column(activity)
         for (mode in PortraitHomeMode.entries) {
             val params = LinearLayout.LayoutParams(-1, -2)
             params.bottomMargin = dp(12)
             content.addView(card(mode), params)
         }
-        val hint = PortraitUi.text(activity, "首页模式仅可通过设置切换", 12f, PortraitStyle.muted)
+        val hint = PortraitUi.text(activity, "之后可在设置 → 首页模式中随时切换", 12f, PortraitStyle.muted)
         hint.gravity = Gravity.CENTER
         hint.setPadding(0, dp(10), 0, dp(4))
         content.addView(hint)
-        dialog = PhoneDialog.sheet(activity, "首页模式", "记住你的选择，下次打开首页直接进入。", content)
-        dialog?.show()
+        return PhoneDialog.sheet(activity, "首页模式", "记住你的选择，下次打开首页直接进入。", content).also {
+            dialog = it
+            it.show()
+        }
     }
 
     private fun card(mode: PortraitHomeMode): LinearLayout {
