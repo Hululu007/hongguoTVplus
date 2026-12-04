@@ -7232,10 +7232,9 @@ class MainActivity: Activity() {
             phoneRecommendationCacheReady=saved!=null
         }
         if(phoneRecommendationCacheReady) return
-        if(mode==PortraitHomeMode.POSTERS && repository.feedAccount?.cookie.isNullOrBlank()) {
-            phoneRecommendationItems=library.cachedRecommendations()
-        }
-        phoneRecommendationStarted=phoneRecommendationItems.isNotEmpty()
+        phoneRecommendationItems=library.cachedRecommendations(repository.feedAccount,mode,channel)
+        // 刷剧先展示缓存，同时重新建立当前频道的分页会话，后续上滑仍能加载更多。
+        phoneRecommendationStarted=phoneRecommendationItems.isNotEmpty() && mode==PortraitHomeMode.POSTERS
         phoneRecommendationCacheReady=true
     }
 
@@ -7306,8 +7305,9 @@ class MainActivity: Activity() {
         previous: List<Series>,
         more: Boolean,
         ticket: Int,
+        account: AccountCredentials?,
     ) {
-        if(!phoneLayout() || ticket!=generation || screen!="catalog" || phoneTab!="home" || phoneDetailCollection) return
+        if(!phoneLayout() || ticket!=generation || screen!="catalog" || phoneTab!="home" || phoneDetailCollection || repository.feedAccount!=account) return
         // 已有内容时等刷新批次完整返回，再一次提交差异，避免多批数据反复移动封面。
         if(!finished && !more && previous.isNotEmpty()) return
         phoneHomeLoading=!finished
@@ -7335,10 +7335,8 @@ class MainActivity: Activity() {
         phoneRecommendationDiagnostic=result.diagnostic
         RuntimeLog.add("recommendations ${result.diagnostic} total=${phoneRecommendationItems.size} " +
             "visible=${phoneRecommendationItems.count { it.id !in library.hidden() }} finished=$finished")
-        // 原海报快照只保存游客推荐，刷剧频道不覆盖其内容。
-        if(phoneRecommendationKey.mode==PortraitHomeMode.POSTERS && repository.feedAccount?.cookie.isNullOrBlank()) {
-            library.cacheRecommendations(phoneRecommendationItems)
-        }
+        // 每批已展示数据都写入所属账号、模式和频道的 SP 快照。
+        library.cacheRecommendations(phoneRecommendationItems,account,phoneRecommendationKey.mode,phoneRecommendationKey.channel)
         if(finished && refresh && !more) phoneImmersiveHome?.finishRefresh(result.items)
         renderPhone()
         // 本批推荐展示后即可收起刷新圈。
@@ -7348,6 +7346,7 @@ class MainActivity: Activity() {
     /** 一次请求固定所属模式、频道和分页，切换分类后不再交付旧频道结果。 */
     private inner class PhoneRecommendationRequest(
         private val key: PhoneRecommendationKey,
+        private val account: AccountCredentials?,
         private val previous: List<Series>,
         private val cursor: RecommendationCursor?,
         private val seen: Set<String>,
@@ -7370,7 +7369,7 @@ class MainActivity: Activity() {
         private fun accepts(): Boolean {
             return !isDestroyed && foreground && scope?.isCancelled!=true && ticket==generation &&
                 phoneLayout() && screen=="catalog" && phoneTab=="home" && !phoneDetailCollection &&
-                key==phoneRecommendationKey
+                key==phoneRecommendationKey && repository.feedAccount==account
         }
 
         private fun partial(result: RecommendationPage) {
@@ -7380,14 +7379,14 @@ class MainActivity: Activity() {
         fun applyPartial(result: RecommendationPage) {
             if(accepts()) {
                 applyPhoneRecommendationPage(result,finished=false,refresh=refresh,
-                    previous=previous,more=more,ticket=ticket)
+                    previous=previous,more=more,ticket=ticket,account=account)
             }
         }
 
         fun complete(result: RecommendationPage) {
             if(accepts()) {
                 applyPhoneRecommendationPage(result,finished=true,refresh=refresh,
-                    previous=previous,more=more,ticket=ticket)
+                    previous=previous,more=more,ticket=ticket,account=account)
             }
         }
 
@@ -7424,7 +7423,7 @@ class MainActivity: Activity() {
             else if(refresh && phoneRecommendationKey.mode==PortraitHomeMode.IMMERSIVE) phoneRecommendationContext else null
         val seen=if(phoneRecommendationKey.mode==PortraitHomeMode.IMMERSIVE && (more || refresh))
             phoneImmersiveHome?.seenSeriesIds().orEmpty() else emptySet()
-        val request=PhoneRecommendationRequest(phoneRecommendationKey,phoneRecommendationItems,cursor,seen,more,refresh,generation)
+        val request=PhoneRecommendationRequest(phoneRecommendationKey,repository.feedAccount,phoneRecommendationItems,cursor,seen,more,refresh,generation)
         phoneRecommendationError=""; phoneRecommendationFailedMore=more
         work(request,request::complete,request::fail)
         // work 先取消旧请求，随后才启动当前加载状态和顶部分类加载圈。
@@ -7447,10 +7446,10 @@ class MainActivity: Activity() {
         phoneRecommendationCursor=null
         phoneRecommendationContext=null
         phoneRecommendationStarted=false
-        phoneRecommendationCacheReady=true
+        phoneRecommendationCacheReady=false
         phoneRecommendationError=""
         phoneRecommendationFailedMore=false
-        phoneRecommendationDiagnostic="账号变化，等待重新请求"
+        phoneRecommendationDiagnostic="账号变化，等待恢复缓存"
         phoneHomeRefreshing=false
         phoneImmersiveHome?.resetFeed()
         if(library.isLoaded && phoneLayout() && screen=="catalog" && phoneTab=="home" && !phoneDetailCollection) {
@@ -7473,12 +7472,11 @@ class MainActivity: Activity() {
         }
     }
 
-    /** 冷启动只恢复游客榜单；账号推荐先联网，不混用之前保存的游客数据。 */
+    /** 冷启动恢复当前登录态的榜单快照，游客和各账号的数据互不混用。 */
     private fun prepareMobileRankCachePhone() {
         if(phoneMobileRankCacheReady) return
         phoneMobileRankCacheReady=true
-        if(!repository.feedAccount?.cookie.isNullOrBlank()) return
-        val pages=library.cachedMobileRanks()
+        val pages=library.cachedMobileRanks(repository.feedAccount)
         val latest=pages.firstOrNull() ?: return
         phoneRankContents=latest.contents
         pages.forEach { cached ->
@@ -7531,7 +7529,7 @@ class MainActivity: Activity() {
             phoneMobileRankPages[mobileRankCacheKey()]=loaded
             phoneMobileRankErrors.remove(mobileRankCacheKey())
             catalog=items; hasMore=loaded.cursor!=null; rankingPhone=null
-            if(account?.cookie.isNullOrBlank()) library.cacheMobileRank(loaded)
+            library.cacheMobileRank(loaded,account)
             renderPhone()
         }
         work({

@@ -7,6 +7,7 @@ import android.os.Handler
 import android.os.Looper
 import android.util.Log
 import com.hongguotv.core.*
+import java.security.MessageDigest
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 
@@ -20,11 +21,14 @@ class Library(context: Context) {
         val retiredWrites = mutableListOf<LatestWriteQueue<String, () -> Any?>>()
         // 独立版本键：旧 home-comic/home-short 存的是网站榜单或分类，不能当作推荐流。
         const val RECOMMENDATION_CACHE_KEY = "phone-recommendation-feed-v1"
+        const val RECOMMENDATION_CACHE_PREFIX = "phone-recommendation-feed-v2-"
+        const val RECOMMENDATION_CACHE_ENTRIES = 20
         const val TV_HOME_CACHE_PREFIX = "tv-home-feed-v1-"
         const val PHONE_CACHE_ITEMS = 120
         const val TV_HOME_CACHE_ITEMS = 40
         const val PHONE_RANK_CACHE_PREFIX = "phone-rank-v1-"
         const val MOBILE_RANK_CACHE_PREFIX = "phone-mobile-rank-v1-"
+        const val MOBILE_RANK_ACCOUNT_CACHE_PREFIX = "phone-mobile-rank-v2-"
         const val HOT_SEARCH_CACHE_KEY = "phone-hot-search-v1"
         const val NEW_RELEASE_CACHE_PREFIX = "phone-new-releases-v1-"
         const val NEW_RELEASE_CACHE_DAYS = 15
@@ -43,7 +47,8 @@ class Library(context: Context) {
     private var index: LibraryIndex? = null
     private val homes = mutableMapOf<ContentType, CatalogPage>()
     private val homeSavedAt = mutableMapOf<ContentType, Long>()
-    private var recommendationCache: CatalogPage? = null
+    private data class CachedRecommendations(val items: List<Series>, val savedAt: Long)
+    private val recommendationCaches = mutableMapOf<String, CachedRecommendations>()
     private val tvHomes = mutableMapOf<String, CatalogPage>()
     private val tvHomeSavedAt = mutableMapOf<String, Long>()
     private val phoneRanks = mutableMapOf<RankBoard, CatalogPage>()
@@ -61,7 +66,7 @@ class Library(context: Context) {
     private data class DiskCaches(
         val homes: Map<ContentType, CatalogPage>, val homeStamps: Map<ContentType, Long>,
         val ranks: Map<RankBoard, CatalogPage>, val rankStamps: Map<RankBoard, Long>,
-        val recommendations: CatalogPage?,
+        val recommendations: Map<String, CachedRecommendations>,
         val tvHomes: Map<String, CatalogPage>, val tvHomeStamps: Map<String, Long>,
         val phoneRanks: Map<RankBoard, CatalogPage>, val phoneRankStamps: Map<RankBoard, Long>,
         val newReleases: Map<String, CachedNewReleases>,
@@ -124,8 +129,20 @@ class Library(context: Context) {
                         }
                     }
                 }
-                val recommendationRaw = homePrefs.getString(RECOMMENDATION_CACHE_KEY, null).orEmpty()
-                val recommendations = CatalogSnapshot.decode(recommendationRaw, now, maxItems = PHONE_CACHE_ITEMS, maxAgeMillis = Long.MAX_VALUE)
+                val recommendationValues = homePrefs.all.filterKeys {
+                    it == RECOMMENDATION_CACHE_KEY || it.startsWith(RECOMMENDATION_CACHE_PREFIX)
+                }
+                val recommendations = recommendationValues.mapNotNull { (key, value) ->
+                    val raw = value as? String ?: return@mapNotNull null
+                    CatalogSnapshot.decode(raw, now, maxItems = PHONE_CACHE_ITEMS, maxAgeMillis = Long.MAX_VALUE)
+                        ?.takeIf { it.items.isNotEmpty() }?.let { page ->
+                            key to CachedRecommendations(page.items, org.json.JSONObject(raw).getLong("savedAt"))
+                        }
+                }.sortedByDescending { it.second.savedAt }.take(RECOMMENDATION_CACHE_ENTRIES).toMap()
+                val staleRecommendationKeys = recommendationValues.keys - recommendations.keys
+                if (staleRecommendationKeys.isNotEmpty()) {
+                    homePrefs.edit().also { edit -> staleRecommendationKeys.forEach(edit::remove) }.commit()
+                }
                 val tvHomeCached = mutableMapOf<String, CatalogPage>()
                 val tvHomeStamps = mutableMapOf<String, Long>()
                 homePrefs.all.filterKeys { it.startsWith(TV_HOME_CACHE_PREFIX) }.forEach { (key, value) ->
@@ -156,13 +173,18 @@ class Library(context: Context) {
                 if (staleReleaseKeys.isNotEmpty()) {
                     homePrefs.edit().also { edit -> staleReleaseKeys.forEach(edit::remove) }.commit()
                 }
-                val mobileRankValues = homePrefs.all.filterKeys { it.startsWith(MOBILE_RANK_CACHE_PREFIX) }
+                val mobileRankValues = homePrefs.all.filterKeys {
+                    it.startsWith(MOBILE_RANK_CACHE_PREFIX) || it.startsWith(MOBILE_RANK_ACCOUNT_CACHE_PREFIX)
+                }
                 val mobileRanks = mobileRankValues.mapNotNull { (key, value) ->
                     MobileRankSnapshot.decode(value as? String ?: return@mapNotNull null, now)
-                        ?.takeIf { key == MOBILE_RANK_CACHE_PREFIX + MobileRankSnapshot.key(it.page.contentId, it.page.boardId) }
-                }.sortedByDescending { it.savedAt }.take(MobileRankSnapshot.MAX_BOARDS)
-                    .associateBy { MobileRankSnapshot.key(it.page.contentId, it.page.boardId)!! }
-                val staleMobileRankKeys = mobileRankValues.keys - mobileRanks.keys.map { MOBILE_RANK_CACHE_PREFIX + it }.toSet()
+                        ?.takeIf {
+                            val boardKey = MobileRankSnapshot.key(it.page.contentId, it.page.boardId)!!
+                            key == MOBILE_RANK_CACHE_PREFIX + boardKey ||
+                                key.matches(Regex("${MOBILE_RANK_ACCOUNT_CACHE_PREFIX}[0-9a-f]{64}-${Regex.escape(boardKey)}"))
+                        }?.let { key to it }
+                }.sortedByDescending { it.second.savedAt }.take(MobileRankSnapshot.MAX_BOARDS).toMap()
+                val staleMobileRankKeys = mobileRankValues.keys - mobileRanks.keys
                 if (staleMobileRankKeys.isNotEmpty()) {
                     homePrefs.edit().also { edit -> staleMobileRankKeys.forEach(edit::remove) }.commit()
                 }
@@ -202,7 +224,7 @@ class Library(context: Context) {
                     index = loaded
                     homes.putAll(boot.homes); homeSavedAt.putAll(boot.homeStamps)
                     ranks.putAll(boot.ranks); rankSavedAt.putAll(boot.rankStamps)
-                    recommendationCache = boot.recommendations
+                    recommendationCaches.putAll(boot.recommendations)
                     tvHomes.putAll(boot.tvHomes); tvHomeSavedAt.putAll(boot.tvHomeStamps)
                     phoneRanks.putAll(boot.phoneRanks); phoneRankSavedAt.putAll(boot.phoneRankStamps)
                     newReleaseCaches.putAll(boot.newReleases)
@@ -315,17 +337,44 @@ class Library(context: Context) {
         homeWrites.submit(mapOf("home-${type.storedValue}" to { CatalogSnapshot.encode(retained, hasMore, now) }))
     }
 
-    /** 手机推荐缓存用于冷启动展示；有缓存时等待用户主动刷新，分页会话不落盘。 */
-    fun cachedRecommendations(): List<Series> {
-        state()
-        return recommendationCache?.items.orEmpty()
+    /** 登录态只取摘要作为缓存分区，不把 Cookie 明文写入内容快照。 */
+    private fun feedCacheScope(account: AccountCredentials?): String {
+        val cookie = account?.cookie?.takeIf { it.isNotBlank() } ?: return "guest"
+        return MessageDigest.getInstance("SHA-256").digest(cookie.toByteArray(Charsets.UTF_8))
+            .joinToString("") { "%02x".format(it.toInt() and 255) }
     }
-    fun cacheRecommendations(items: List<Series>) {
+
+    private fun recommendationCacheKey(account: AccountCredentials?, mode: PortraitHomeMode, channel: HomeFeedChannel): String {
+        val scope = feedCacheScope(account)
+        // 旧键只归属于游客海报推荐，登录账号和刷剧频道各读自己的快照。
+        if (scope == "guest" && mode == PortraitHomeMode.POSTERS && channel == HomeFeedChannel.RECOMMEND) {
+            return RECOMMENDATION_CACHE_KEY
+        }
+        return "$RECOMMENDATION_CACHE_PREFIX$scope-${mode.name}-${channel.name}"
+    }
+
+    /** 手机首页按登录态、展示模式和频道保存展示数据，分页会话不落盘。 */
+    fun cachedRecommendations(account: AccountCredentials?, mode: PortraitHomeMode, channel: HomeFeedChannel): List<Series> {
         state()
-        val now = System.currentTimeMillis()
+        return recommendationCaches[recommendationCacheKey(account, mode, channel)]?.items.orEmpty()
+    }
+    fun cacheRecommendations(items: List<Series>, account: AccountCredentials?, mode: PortraitHomeMode, channel: HomeFeedChannel) {
+        state()
         val retained = phoneCacheItems(items)
-        recommendationCache = CatalogPage(retained, true)
-        homeWrites.submit(mapOf(RECOMMENDATION_CACHE_KEY to { CatalogSnapshot.encode(retained, true, now, maxItems = PHONE_CACHE_ITEMS) }))
+        // 空响应保留上一份有效快照，避免临时接口异常清掉冷启动数据。
+        if (retained.isEmpty()) return
+        val key = recommendationCacheKey(account, mode, channel)
+        val now = System.currentTimeMillis()
+        recommendationCaches[key] = CachedRecommendations(retained, now)
+        val batch = linkedMapOf<String, () -> Any?>(key to {
+            CatalogSnapshot.encode(retained, true, now, maxItems = PHONE_CACHE_ITEMS)
+        })
+        recommendationCaches.entries.filter { it.key != key }.sortedByDescending { it.value.savedAt }
+            .drop(RECOMMENDATION_CACHE_ENTRIES - 1).map { it.key }.forEach { old ->
+                recommendationCaches.remove(old)
+                batch[old] = { null }
+            }
+        homeWrites.submit(batch)
     }
 
     private fun phoneCacheItems(items: List<Series>) = items.distinctBy { it.id }.take(PHONE_CACHE_ITEMS)
@@ -375,19 +424,27 @@ class Library(context: Context) {
         }))
     }
 
-    /** 完整目录和各内容/子榜的展示快照；不复用落盘前的分页会话。 */
-    fun cachedMobileRanks(): List<MobileRankPage> {
-        state()
-        val now = System.currentTimeMillis()
-        return mobileRankCaches.values.filter { now - it.savedAt in 0..MobileRankSnapshot.MAX_AGE }
-            .sortedByDescending { it.savedAt }.map { it.page }
+    private fun mobileRankCachePrefix(account: AccountCredentials?): String {
+        val scope = feedCacheScope(account)
+        return if (scope == "guest") MOBILE_RANK_CACHE_PREFIX else "$MOBILE_RANK_ACCOUNT_CACHE_PREFIX$scope-"
     }
 
-    fun cacheMobileRank(page: MobileRankPage) {
+    /** 完整目录和各内容/子榜按登录态隔离；不复用落盘前的分页会话。 */
+    fun cachedMobileRanks(account: AccountCredentials?): List<MobileRankPage> {
         state()
-        val key = MobileRankSnapshot.key(page.contentId, page.boardId) ?: return
         val now = System.currentTimeMillis()
-        val directory = page.contents.ifEmpty { mobileRankCaches.values.maxByOrNull { it.savedAt }?.page?.contents.orEmpty() }
+        val prefix = mobileRankCachePrefix(account)
+        return mobileRankCaches.filter { (key, cached) ->
+            key.startsWith(prefix) && now - cached.savedAt in 0..MobileRankSnapshot.MAX_AGE
+        }.values.sortedByDescending { it.savedAt }.map { it.page }
+    }
+
+    fun cacheMobileRank(page: MobileRankPage, account: AccountCredentials?) {
+        state()
+        val boardKey = MobileRankSnapshot.key(page.contentId, page.boardId) ?: return
+        val key = mobileRankCachePrefix(account) + boardKey
+        val now = System.currentTimeMillis()
+        val directory = page.contents.ifEmpty { cachedMobileRanks(account).firstOrNull()?.contents.orEmpty() }
         val retained = MobileRankSnapshot.retain(page.copy(contents = directory))
         // 无目录的续页不替换可用快照；等首屏提供有效目录后再保存。
         if (directory.isEmpty() || directory.none { it.id == retained.contentId && it.boards.any { board -> board.id == retained.boardId } }) return
@@ -396,10 +453,10 @@ class Library(context: Context) {
             mobileRankCaches.entries.filter { it.key != key }.sortedByDescending { it.value.savedAt }
                 .drop(MobileRankSnapshot.MAX_BOARDS - 1).map { it.key }
         val batch = linkedMapOf<String, () -> Any?>(
-            MOBILE_RANK_CACHE_PREFIX + key to { MobileRankSnapshot.encode(retained, now) })
+            key to { MobileRankSnapshot.encode(retained, now) })
         stale.forEach { old ->
             mobileRankCaches.remove(old)
-            batch[MOBILE_RANK_CACHE_PREFIX + old] = { null }
+            batch[old] = { null }
         }
         homeWrites.submit(batch)
     }
