@@ -596,6 +596,9 @@ class MainActivity: Activity() {
     private var tvPauseButton: ImageButton?=null
     private lateinit var controls: LinearLayout
     private var panel=false
+    /** 按住屏幕或按键期间暂停自动收起，松开后重新计算无操作时间。 */
+    private var playbackTouchActive=false
+    private var playbackKeyActive=false
     /** TV 播放菜单里的常驻状态文字，用来承载控制条自动收起所需的「已暂停」指示。 */
     private var tvPlaybackStatus: TextView?=null
     private var tvPlaybackMenu: TvPlaybackMenu?=null
@@ -664,7 +667,11 @@ class MainActivity: Activity() {
             main.postDelayed(this,1000)
         }
     }
-    private val hideHud=Runnable { if(screen=="player" && canAutoHideHud() && player?.isPlaying==true && !playError) hidePlaybackOverlay() }
+    private val hideHud=Runnable {
+        if(screen=="player" && foreground && canAutoHideHud() && player?.isPlaying==true && !playError) {
+            if(phonePlayerLayout()) phonePlayer?.hideControlsForInactivity() else hidePlaybackOverlay()
+        }
+    }
     private val remoteSeekTimeout=Runnable { finishRemoteSeek(commit=true) }
     private fun dp(value: Number)=(value.toFloat()*resources.displayMetrics.density).toInt()
     private fun widthDp()=resources.displayMetrics.widthPixels/resources.displayMetrics.density
@@ -4583,7 +4590,7 @@ class MainActivity: Activity() {
                     if(active()) {
                         if(playing) { warmAdjacentEpisode(); maybePrefetch() }
                         else if(!p.playWhenReady) saveProgress()
-                        if(hud.visibility==View.VISIBLE) showHud()
+                        if(hud.visibility==View.VISIBLE) showHud() else scheduleHideHud()
                         syncMediaSession()
                     }
                 }
@@ -5282,21 +5289,35 @@ class MainActivity: Activity() {
     }
 
     private fun canAutoHideHud(): Boolean {
-        if(touchSeekBar!=null || pendingSeek!=null || seekInProgress) return false
-        if(!touchPlayback) return !panel
-        return (!panel || tvPlaybackStatus?.isAttachedToWindow==true) && TvDialog.topmostDialog()==null
+        if(resources.configuration.orientation!=android.content.res.Configuration.ORIENTATION_LANDSCAPE) return false
+        if(playbackTouchActive || playbackKeyActive || ffActive || touchSeekBar!=null || pendingSeek!=null || seekInProgress) return false
+        if(!hasWindowFocus() || TvDialog.topmostDialog()!=null || episodePanel!=null || phoneEpisodeSheet!=null) return false
+        if(phonePlayerLayout()) return phonePlayer?.canAutoHideControls()==true
+        // 常规操作菜单可随进度条收起；错误恢复和播放结束面板继续保留。
+        return hud.visibility==View.VISIBLE && (!panel || tvPlaybackMenu?.isAttachedToWindow==true)
     }
-    private fun scheduleHideHud() {
+    internal fun scheduleHideHud() {
         main.removeCallbacks(hideHud)
-        val allow=canAutoHideHud() && !playError
-        if(screen=="player" && allow && !ffActive && player?.isPlaying==true) main.postDelayed(hideHud,4500)
+        if(screen=="player" && foreground && !playError && canAutoHideHud() && player?.isPlaying==true) {
+            main.postDelayed(hideHud,3_000L)
+        }
     }
     override fun dispatchTouchEvent(event: MotionEvent): Boolean {
         if(!activityInitialized) return super.dispatchTouchEvent(event)
-        if(!touchPlayback) return super.dispatchTouchEvent(event)
-        if(screen=="player" && event.actionMasked==MotionEvent.ACTION_DOWN) main.removeCallbacks(hideHud)
+        if(screen=="player") {
+            when(event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> { playbackTouchActive=true; main.removeCallbacks(hideHud) }
+                MotionEvent.ACTION_UP,MotionEvent.ACTION_CANCEL -> playbackTouchActive=false
+            }
+        }
         val handled=super.dispatchTouchEvent(event)
-        if(screen=="player" && hud.visibility==View.VISIBLE && (event.actionMasked==MotionEvent.ACTION_UP || event.actionMasked==MotionEvent.ACTION_CANCEL)) scheduleHideHud()
+        if(screen=="player" && (event.actionMasked==MotionEvent.ACTION_UP || event.actionMasked==MotionEvent.ACTION_CANCEL)) scheduleHideHud()
+        return handled
+    }
+    override fun dispatchGenericMotionEvent(event: MotionEvent): Boolean {
+        val handled=super.dispatchGenericMotionEvent(event)
+        // 鼠标移动与滚轮同样属于操作，不能沿用移动前的隐藏倒计时。
+        if(activityInitialized && screen=="player") scheduleHideHud()
         return handled
     }
     private fun showHud() {
@@ -6064,7 +6085,7 @@ class MainActivity: Activity() {
         controls.addView(menu,lp(-1,-2))
         updatePlaybackText()
         menu.focusPrimary()
-        if(touchPlayback) scheduleHideHud()
+        scheduleHideHud()
     }
     /** 菜单不再放播放按钮后，用一行文字同步「正在播放 / 已暂停」，并据此触发控制条自动收起。 */
     private fun refreshTvPlaybackStatus() {
@@ -8245,7 +8266,10 @@ class MainActivity: Activity() {
         val data=detail ?: return
         val oldView=playerView ?: return
         // 全屏按钮可能已经换好手机皮肤，随后的方向回调只需让现有布局重新测量。
-        if(phonePlayerLayout() && phonePlayer!=null && phonePlayerRenderedFullscreen==phoneFullscreenPlayback) return
+        if(phonePlayerLayout() && phonePlayer!=null && phonePlayerRenderedFullscreen==phoneFullscreenPlayback) {
+            scheduleHideHud()
+            return
+        }
 
         tvTools.close()
         episodePanel?.dismiss(); episodePanel=null
@@ -8294,6 +8318,7 @@ class MainActivity: Activity() {
             refreshTvPlaybackLoading()
         }
         refreshPhonePlayerNow()
+        scheduleHideHud()
     }
     /**
      * PhonePlayer 切换全屏后的收尾：全屏状态变了、界面可能刚换了皮肤，
@@ -8717,6 +8742,11 @@ class MainActivity: Activity() {
     override fun onBackPressed() { if(activityInitialized) goBack() else finish() }
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
         if(!activityInitialized || !library.isLoaded) return super.dispatchKeyEvent(event)
+        if(screen=="player") {
+            if(event.action==KeyEvent.ACTION_DOWN) playbackKeyActive=true
+            else if(event.action==KeyEvent.ACTION_UP) playbackKeyActive=false
+            scheduleHideHud()
+        }
         // 遥控一按就把鼠标专属的东西收起来：最近一次操作已经换人了
         if(mouseSeen && screen=="player") { mouseSeen=false; refreshPointerUi() }
         if(handleCatalogDown(event)) return true
@@ -8942,7 +8972,9 @@ class MainActivity: Activity() {
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         if(!activityInitialized) { super.onWindowFocusChanged(hasFocus); return }
         super.onWindowFocusChanged(hasFocus)
+        playbackTouchActive=false; playbackKeyActive=false
         if (!hasFocus) { cancelPendingSeek(); stopFastForward(refreshUi=false) }
+        scheduleHideHud()
         homePlayback?.setActive(foreground && hasFocus && screen=="catalog" && tab==0 && !phoneLayout())
         updateImmersiveHomeActive()
         // 手机设置页的取值都改在独立弹窗里：弹窗关闭、窗口重新拿到焦点时刷新一遍右侧文案，
@@ -8957,6 +8989,8 @@ class MainActivity: Activity() {
     override fun onPause() {
         if(!activityInitialized) { super.onPause(); return }
         tvVideoFrameWaitStartedAt=0L
+        playbackTouchActive=false; playbackKeyActive=false
+        main.removeCallbacks(hideHud)
         phoneImmersiveHome?.setActive(false)
         homePlayback?.setActive(false)
         main.removeCallbacks(heartbeatRunnable)

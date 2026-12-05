@@ -579,6 +579,15 @@ class PhonePlayer(
         return seekBar
     }
 
+    /** 只有横屏全屏的可见控件参与自动收起，竖屏与长按倍速仍走原有显隐。 */
+    internal fun canAutoHideControls(): Boolean = fullscreen && controls != null && !uiHidden &&
+        !longPressFingerDown && !longPressSpeedActive && !longPressLocked &&
+        seekBar?.scrubbing != true && episodeSheetTopOnScreen == null
+
+    internal fun hideControlsForInactivity() {
+        if (canAutoHideControls()) setUiHidden(true)
+    }
+
     fun isFullscreen() = fullscreen
 
     /** 旋转重建前记下全屏状态；新外壳渲染后恢复，避免方向弹回竖屏。 */
@@ -1122,9 +1131,8 @@ class PhonePlayer(
                     .alpha(0f)
                     .setDuration(180)
                     .withEndAction {
-                        // 回调绑定这一次的隐藏目标：即使之后又单击恢复，
-                        // 旧动画的结束回调也不能把新显示的控件再次藏掉。
-                        if (hidden) layer.visibility = View.GONE
+                        // 以当前沉浸状态为准，避免旧动画把已经重新显示的控件藏掉。
+                        if (uiHidden) layer.visibility = View.GONE
                     }
                     .start()
             } else {
@@ -1135,6 +1143,7 @@ class PhonePlayer(
                     .start()
             }
         }
+        activity.scheduleHideHud()
     }
 
     /**
