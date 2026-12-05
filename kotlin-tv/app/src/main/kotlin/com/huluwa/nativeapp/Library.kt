@@ -22,6 +22,7 @@ class Library(context: Context) {
         const val RECOMMENDATION_CACHE_KEY = "phone-recommendation-feed-v1"
         const val RECOMMENDATION_CACHE_PREFIX = "phone-recommendation-feed-v2-"
         const val RECOMMENDATION_CACHE_ENTRIES = 20
+        const val RECOMMENDATION_LANDING_PREFIX = "phone-feed-landing-v1-"
         const val TV_HOME_CACHE_PREFIX = "tv-home-feed-v1-"
         const val PHONE_CACHE_ITEMS = 120
         const val TV_HOME_CACHE_ITEMS = 40
@@ -48,9 +49,10 @@ class Library(context: Context) {
     private val homeSavedAt = mutableMapOf<ContentType, Long>()
     private data class CachedRecommendations(
         val items: List<Series>, val savedAt: Long,
-        val history: List<RecommendationMaterial> = emptyList(),
     )
     private val recommendationCaches = mutableMapOf<String, CachedRecommendations>()
+    private val recommendationLandings = mutableMapOf<String, RecommendationLandingSnapshot>()
+    private val pendingRecommendationLandings = mutableMapOf<String, RecommendationLandingSnapshot>()
     private val tvHomes = mutableMapOf<String, CatalogPage>()
     private val tvHomeSavedAt = mutableMapOf<String, Long>()
     private val phoneRanks = mutableMapOf<RankBoard, CatalogPage>()
@@ -69,6 +71,7 @@ class Library(context: Context) {
         val homes: Map<ContentType, CatalogPage>, val homeStamps: Map<ContentType, Long>,
         val ranks: Map<RankBoard, CatalogPage>, val rankStamps: Map<RankBoard, Long>,
         val recommendations: Map<String, CachedRecommendations>,
+        val recommendationLandings: Map<String, RecommendationLandingSnapshot>,
         val tvHomes: Map<String, CatalogPage>, val tvHomeStamps: Map<String, Long>,
         val phoneRanks: Map<RankBoard, CatalogPage>, val phoneRankStamps: Map<RankBoard, Long>,
         val newReleases: Map<String, CachedNewReleases>,
@@ -136,19 +139,21 @@ class Library(context: Context) {
                     it == RECOMMENDATION_CACHE_KEY || it.startsWith(RECOMMENDATION_CACHE_PREFIX)
                 }
                 val recommendations = recommendationValues.mapNotNull { (key, value) ->
+                    // 旧刷剧候选池和跨启动消费历史不符合单条落地缓存协议，升级后不再恢复。
+                    if ("-IMMERSIVE-" in key) return@mapNotNull null
                     val raw = value as? String ?: return@mapNotNull null
                     CatalogSnapshot.decode(raw, now, maxItems = PHONE_CACHE_ITEMS, maxAgeMillis = Long.MAX_VALUE)
                         ?.takeIf { it.items.isNotEmpty() }?.let { page ->
-                            val value = org.json.JSONObject(raw)
-                            val history = value.optJSONArray("feed_history")
-                            val materials = if (history == null) emptyList() else
-                                (0 until minOf(history.length(), 60)).mapNotNull { index ->
-                                    history.optJSONObject(index)?.let { RecommendationMaterial.fromJson(it) }
-                                }
-                            key to CachedRecommendations(page.items, value.getLong("savedAt"), materials)
+                            key to CachedRecommendations(page.items, org.json.JSONObject(raw).getLong("savedAt"))
                         }
                 }.sortedByDescending { it.second.savedAt }.take(RECOMMENDATION_CACHE_ENTRIES).toMap()
-                val staleRecommendationKeys = recommendationValues.keys - recommendations.keys
+                val landingValues = homePrefs.all.filterKeys { it.startsWith(RECOMMENDATION_LANDING_PREFIX) }
+                val landings = landingValues.mapNotNull { (key, value) ->
+                    (value as? String)?.let { RecommendationLandingSnapshot.decode(it, now) }?.let { key to it }
+                }.toMap()
+                // 红果默认 disableExpire=true，读取后保留磁盘副本；仅删除无效或已过期的落地数据。
+                val staleRecommendationKeys = (recommendationValues.keys - recommendations.keys) +
+                    (landingValues.keys - landings.keys)
                 if (staleRecommendationKeys.isNotEmpty()) {
                     homePrefs.edit().also { edit -> staleRecommendationKeys.forEach(edit::remove) }.commit()
                 }
@@ -221,7 +226,7 @@ class Library(context: Context) {
                 if (staleRatingKeys.isNotEmpty()) {
                     homePrefs.edit().also { edit -> staleRatingKeys.forEach(edit::remove) }.commit()
                 }
-                Pair(loaded, DiskCaches(cached, stamps, rankCached, rankStamps, recommendations,
+                Pair(loaded, DiskCaches(cached, stamps, rankCached, rankStamps, recommendations, landings,
                     tvHomeCached, tvHomeStamps, phoneRankCached, phoneRankStamps, newReleases, mobileRanks, hotSearch, seasons, ratings))
             }
             main.post {
@@ -234,6 +239,7 @@ class Library(context: Context) {
                     homes.putAll(boot.homes); homeSavedAt.putAll(boot.homeStamps)
                     ranks.putAll(boot.ranks); rankSavedAt.putAll(boot.rankStamps)
                     recommendationCaches.putAll(boot.recommendations)
+                    recommendationLandings.putAll(boot.recommendationLandings)
                     tvHomes.putAll(boot.tvHomes); tvHomeSavedAt.putAll(boot.tvHomeStamps)
                     phoneRanks.putAll(boot.phoneRanks); phoneRankSavedAt.putAll(boot.phoneRankStamps)
                     newReleaseCaches.putAll(boot.newReleases)
@@ -368,52 +374,53 @@ class Library(context: Context) {
         return key
     }
 
-    /** 手机首页按登录态、展示模式和频道保存展示数据，分页会话不落盘。 */
+    /** 海报模式继续使用既有列表快照；刷剧落地缓存由独立协议读取。 */
     fun cachedRecommendations(account: AccountCredentials?, mode: PortraitHomeMode, channel: HomeFeedChannel): List<Series> {
         state()
-        val cache = recommendationCaches[recommendationCacheKey(account, mode, channel)] ?: return emptyList()
-        if (mode != PortraitHomeMode.IMMERSIVE) return cache.items
-        // 冷启动候选只保留一天；消费历史独立保留，不再每次重播列表第一部。
-        if (System.currentTimeMillis() - cache.savedAt !in 0..86_400_000L) return emptyList()
-        val seen = cache.history.mapTo(hashSetOf()) { it.seriesId }
-        val lastIndex = cache.items.indexOfFirst { it.id == cache.history.lastOrNull()?.seriesId }
-        val candidates = cache.items.drop(lastIndex + 1) + cache.items.take(lastIndex + 1)
-        return candidates.filter { it.id !in seen }
+        if (mode == PortraitHomeMode.IMMERSIVE) return emptyList()
+        return recommendationCaches[recommendationCacheKey(account, mode, channel)]?.items.orEmpty()
     }
 
-    fun recommendationHistory(account: AccountCredentials?, channel: HomeFeedChannel): List<RecommendationMaterial> {
+    fun takeRecommendationLanding(account: AccountCredentials?, channel: HomeFeedChannel): RecommendationLandingSnapshot? {
         state()
-        return recommendationCaches[recommendationCacheKey(account, PortraitHomeMode.IMMERSIVE, channel)]?.history.orEmpty()
+        if (channel != HomeFeedChannel.RECOMMEND) return null
+        val cache = recommendationLandings.remove(RECOMMENDATION_LANDING_PREFIX + feedCacheScope(account)) ?: return null
+        return cache.takeIf { System.currentTimeMillis() - it.savedAt in 0..RecommendationLandingSnapshot.EXPIRE_MILLIS }
     }
 
-    /** 只由刷剧真实选页上报；预加载、收到列表及后台页面均不算已浏览。 */
-    fun recordRecommendationExposure(series: Series, candidates: List<Series>, account: AccountCredentials?, channel: HomeFeedChannel) {
+    /** 选页只记录下一条候选，真正进入后台时才写入磁盘，不保存已看队列。 */
+    fun recordRecommendationLanding(item: Series, context: RecommendationCursor, hasMore: Boolean,
+        account: AccountCredentials?, channel: HomeFeedChannel) {
         state()
-        val key = recommendationCacheKey(account, PortraitHomeMode.IMMERSIVE, channel)
-        val old = recommendationCaches[key] ?: return
-        val material = RecommendationMaterial.fromSeries(series)
-        val retained = phoneCacheItems(listOf(series) + candidates)
-        if (old.history.lastOrNull() == material && old.items == retained) return
-        val history = (old.history.filterNot { it.seriesId == series.id } + material).takeLast(60)
-        // 单独滚动冷启动候选窗口，不能始终缓存整个长列表最前面的 120 部。
-        val cache = CachedRecommendations(retained, System.currentTimeMillis(), history)
-        recommendationCaches[key] = cache
-        homeWrites.submit(mapOf(key to { encodeRecommendations(cache) }))
+        if (channel != HomeFeedChannel.RECOMMEND || context.channel != channel) return
+        val key = RECOMMENDATION_LANDING_PREFIX + feedCacheScope(account)
+        pendingRecommendationLandings[key] = RecommendationLandingSnapshot(item,
+            context.copy(accountGeneration = null), hasMore, System.currentTimeMillis())
     }
 
-    private fun encodeRecommendations(cache: CachedRecommendations): String {
-        return org.json.JSONObject(CatalogSnapshot.encode(cache.items, true, cache.savedAt, maxItems = PHONE_CACHE_ITEMS))
-            .put("feed_history", org.json.JSONArray(cache.history.map(RecommendationMaterial::toJson))).toString()
+    fun persistRecommendationLanding() {
+        if (closed || !isLoaded || pendingRecommendationLandings.isEmpty()) return
+        val now = System.currentTimeMillis()
+        val batch: Map<String, () -> Any?> = pendingRecommendationLandings.mapValues { (_, pending) ->
+            val cache = pending.copy(savedAt = now)
+            val encode: () -> Any? = { cache.encode() }
+            encode
+        }
+        homeWrites.submit(batch)
     }
+
+    private fun encodeRecommendations(cache: CachedRecommendations): String =
+        CatalogSnapshot.encode(cache.items, true, cache.savedAt, maxItems = PHONE_CACHE_ITEMS)
 
     fun cacheRecommendations(items: List<Series>, account: AccountCredentials?, mode: PortraitHomeMode, channel: HomeFeedChannel) {
         state()
+        if (mode == PortraitHomeMode.IMMERSIVE) return
         val retained = phoneCacheItems(items)
         // 空响应保留上一份有效快照，避免临时接口异常清掉冷启动数据。
         if (retained.isEmpty()) return
         val key = recommendationCacheKey(account, mode, channel)
         val now = System.currentTimeMillis()
-        val cache = CachedRecommendations(retained, now, recommendationCaches[key]?.history.orEmpty())
+        val cache = CachedRecommendations(retained, now)
         recommendationCaches[key] = cache
         val batch = linkedMapOf<String, () -> Any?>(key to { encodeRecommendations(cache) })
         recommendationCaches.entries.filter { it.key != key }.sortedByDescending { it.value.savedAt }

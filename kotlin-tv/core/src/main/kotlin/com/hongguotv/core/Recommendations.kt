@@ -55,7 +55,7 @@ data class RecommendationRequestContext(
     /** 本机请求归属检查，不作为官方接口参数发送。 */
     val accountKey: String? = null,
 ) {
-    val filterIds: Set<String> get() = materials.mapNotNullTo(linkedSetOf()) {
+    val filterIds: List<String> get() = materials.mapNotNull {
         it.filterId.takeIf(String::isNotBlank)
     }
 
@@ -73,7 +73,7 @@ data class RecommendationRequestContext(
         // 对齐 j24.d1.e：额外响应模型合并只用于推荐频道且受实验开关控制。
         val supplemental = if (mergeResponseFilterInfos && values["tab_type"] == "16") serverFilterInfos else emptyList()
         val infos = (materials.map { it.recFilterInfo } + supplemental)
-            .filter(String::isNotBlank).map { JSONObject(it) }.distinctBy { it.toString() }
+            .filter(String::isNotBlank).map { JSONObject(it) }
         if (infos.isNotEmpty()) values["rec_filter_info_list"] = JSONArray(infos).toString()
         if (cellRequest) values["first_screen_impression_gids"] = JSONArray(firstScreenImpressionGids).toString()
         if (refresh) {
@@ -260,10 +260,10 @@ internal object RecommendationParser {
             recFilterInfos = collectFilterInfos(cells),
         )
         val cursor = if (context.bottomUnlimited || tab.optBoolean("has_more", false)) context else null
-        val unique = items.distinctBy(Series::id)
-        val diagnostic = "tab=${channel.tabType} cells=${cells.size} parsed=${unique.size} " +
+        val pageItems = items.toList()
+        val diagnostic = "tab=${channel.tabType} cells=${cells.size} parsed=${pageItems.size} " +
             "cellChange=${context.bottomUnlimited} continuation=${cursor != null}"
-        return RecommendationPage(unique, cursor, diagnostic, context)
+        return RecommendationPage(pageItems, cursor, diagnostic, context)
     }
 
     fun next(root: JSONObject, previous: RecommendationCursor): RecommendationPage {
@@ -276,9 +276,9 @@ internal object RecommendationParser {
         val context = previous.copy(offset = offset, sessionId = data.str("session_id"),
             recFilterInfos = collectFilterInfos(cells))
         val cursor = if (data.optBoolean("has_more", false)) context else null
-        val unique = items.distinctBy(Series::id)
+        val pageItems = items.toList()
         val diagnostic = "tab=${previous.channel.tabType} change=${cells.isNotEmpty()} cells=${cells.size} " +
-            "parsed=${unique.size} hasMore=${data.optBoolean("has_more", false)} offset=${previous.offset} next=$offset"
-        return RecommendationPage(unique, cursor, diagnostic, context)
+            "parsed=${pageItems.size} hasMore=${data.optBoolean("has_more", false)} offset=${previous.offset} next=$offset"
+        return RecommendationPage(pageItems, cursor, diagnostic, context)
     }
 }

@@ -311,7 +311,7 @@ open class ContentRepository(
     /** 单列 cell/change 只传官方视频请求模型赋值的字段。 */
     private fun nextRecommendationPage(
         next: RecommendationCursor,
-        filterIds: Set<String>,
+        filterIds: List<String>,
         account: AccountCredentials?,
         bottomTabRefresh: Boolean = false,
         requestContext: RecommendationRequestContext? = null,
@@ -344,7 +344,7 @@ open class ContentRepository(
         channel: HomeFeedChannel,
         next: RecommendationCursor?,
         requestType: String,
-        filterIds: Set<String>,
+        filterIds: List<String>,
         account: AccountCredentials?,
         bottomTabRefresh: Boolean = false,
         requestContext: RecommendationRequestContext? = null,
@@ -398,7 +398,7 @@ open class ContentRepository(
             requestContext.accountKey == (account?.cacheKey ?: "guest")) {
             "推荐过滤记录不属于当前账号，请重新加载"
         }
-        val filters = filterIds + requestContext?.filterIds.orEmpty()
+        val filters = filterIds.toList() + requestContext?.filterIds.orEmpty()
         val page = when {
             // 没有单元上下文时仍按本次刷新动作走 tab 请求，不能退回普通 Open 丢掉刷新原因。
             cursor == null -> recommendationTabPage(channel, null,

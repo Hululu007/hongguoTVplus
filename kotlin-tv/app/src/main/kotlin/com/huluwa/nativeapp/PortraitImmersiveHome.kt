@@ -19,6 +19,7 @@ import androidx.media3.ui.PlayerView
 import androidx.viewpager2.widget.ViewPager2
 import com.hongguotv.core.ContentRepository
 import com.hongguotv.core.HomeFeedChannel
+import com.hongguotv.core.RecommendationConsumption
 import com.hongguotv.core.RecommendationMaterial
 import com.hongguotv.core.Series
 import java.io.Closeable
@@ -60,17 +61,18 @@ internal class PortraitImmersiveHome(
         advanceCompleted = false, preRenderEnabled = true, renderViewsChanged = ::onRenderViewsChanged,
         onCheckpoint = { progress, immediate -> activity.recordFeedProgressPhone(progress, playbackAccount, immediate) })
     private var items: List<Series> = emptyList()
-    private var historyPrefix: List<Series> = emptyList()
-    private val viewedSeriesIds = LinkedHashSet<String>()
-    private data class ChannelPosition(val prefix: List<Series>, val viewed: Set<String>, val anchor: String)
+    private var consumption = RecommendationConsumption()
+    private data class ChannelPosition(val consumption: RecommendationConsumption, val position: Int, val landingPosition: Int)
     private val channelPositions = mutableMapOf<HomeFeedChannel, ChannelPosition>()
-    private var restoredAnchor = ""
+    private var restoredPosition = 0
+    private var landingPosition = -1
+    private var selectedEntry: Series? = null
+    private var settledEntry: Series? = null
     private var pageDragged = false
     private var refreshPending = false
     private var activeChannel = activity.homeFeedChannelPhone
     private var headerRefreshing = false
     private var selectedId = ""
-    private var settledId = ""
     private var introSeriesId = ""
     private var introExpanded = false
     private var previewState: TvHomePlayback.State? = null
@@ -255,18 +257,11 @@ internal class PortraitImmersiveHome(
         if (activeChannel != activity.homeFeedChannelPhone) resetFeed(preserveChannels = true)
         if (!loading) refreshPending = false
         updateHeader(loading && activity.homeFeedRefreshingPhone)
-        val anchor = items.getOrNull(pager.currentItem)?.id ?: restoredAnchor.ifBlank { selectedId }
-        val next = ArrayList<Series>()
-        val seen = HashSet<String>()
+        val position = if (items.isEmpty()) restoredPosition else pager.currentItem
         val hidden = activity.phoneLibrary.hidden()
-        val consumed = seenSeriesIds()
-        val retained = (historyPrefix + items).mapTo(hashSetOf()) { it.id }
-        for (series in historyPrefix + activity.recommendationItemsPhone) {
-            if (series.id in hidden || series.id in consumed && series.id !in retained && series.id != anchor) continue
-            if (seen.add(series.id)) next.add(series)
-        }
-        replaceItems(next, anchor)
-        if (items.isNotEmpty()) restoredAnchor = ""
+        val next = activity.recommendationItemsPhone.filter { it.id !in hidden }
+        replaceItems(next, position)
+        if (items.isNotEmpty()) restoredPosition = 0
         information.visibility = if (items.isEmpty()) View.GONE else View.VISIBLE
         message.visibility = if (items.isEmpty()) View.VISIBLE else View.GONE
         message.text = when {
@@ -283,18 +278,17 @@ internal class PortraitImmersiveHome(
     fun resetFeed(preserveChannels: Boolean = false) {
         if (closed) return
         if (preserveChannels) {
-            channelPositions[activeChannel] = ChannelPosition(items.take(pager.currentItem + 1),
-                viewedSeriesIds.toSet(), items.getOrNull(pager.currentItem)?.id.orEmpty())
+            channelPositions[activeChannel] = ChannelPosition(consumption, pager.currentItem, landingPosition)
         } else channelPositions.clear()
         activeChannel = activity.homeFeedChannelPhone
         val saved = channelPositions[activeChannel]
-        historyPrefix = saved?.prefix.orEmpty()
-        viewedSeriesIds.clear()
-        viewedSeriesIds.addAll(saved?.viewed.orEmpty())
-        restoredAnchor = saved?.anchor.orEmpty()
+        consumption = saved?.consumption ?: RecommendationConsumption()
+        restoredPosition = saved?.position ?: 0
+        landingPosition = saved?.landingPosition ?: -1
+        selectedEntry = null
+        settledEntry = null
         pageDragged = false
         selectedId = ""
-        settledId = ""
         introSeriesId = ""
         introExpanded = false
         introRow.visibility = View.GONE
@@ -305,7 +299,7 @@ internal class PortraitImmersiveHome(
         playback.setActive(false)
         playback.clearSelection()
         playbackAccount = activity.phoneFeedAccount()
-        replaceItems(emptyList(), "")
+        replaceItems(emptyList(), 0)
         progress.progress = 0
         paused.visibility = View.GONE
         information.visibility = View.GONE
@@ -316,24 +310,18 @@ internal class PortraitImmersiveHome(
         message.visibility = View.VISIBLE
     }
 
-    private fun replaceItems(next: List<Series>, anchor: String) {
-        if (items != next) {
+    private fun replaceItems(next: List<Series>, position: Int) {
+        val current = items.getOrNull(pager.currentItem)
+        val retained = if (current == null) -1 else next.indexOfFirst { it === current }
+        val target = if (retained >= 0) retained else position.coerceIn(0, (next.size - 1).coerceAtLeast(0))
+        val changed = items.size != next.size || items.indices.any { items[it] !== next[it] }
+        if (changed) {
             val oldSize = items.size
-            var appendOnly = next.size >= oldSize
-            for (index in 0 until minOf(oldSize, next.size)) {
-                if (items[index] != next[index]) appendOnly = false
-            }
+            val appendOnly = next.size >= oldSize && items.indices.all { items[it] === next[it] }
             if (!appendOnly) playback.setActive(false)
             items = next
             if (appendOnly) adapter.notifyItemRangeInserted(oldSize, next.size - oldSize)
             else adapter.notifyDataSetChanged()
-        }
-        var target = 0
-        for (index in items.indices) {
-            if (items[index].id == anchor) {
-                target = index
-                break
-            }
         }
         if (items.isNotEmpty() && pager.currentItem != target) pager.setCurrentItem(target, false)
     }
@@ -345,47 +333,24 @@ internal class PortraitImmersiveHome(
         updateHeader(true)
     }
 
-    /** Activity 确认联网且选择 g2(1) 缓存支路后调用；未命中时不在列表层发起刷新。 */
-    fun tryRefreshFromCache(): Boolean {
-        if (closed || activeChannel != activity.homeFeedChannelPhone) return false
-        for (index in pager.currentItem + 1 until items.size) {
-            if (items[index].id in viewedSeriesIds) continue
-            cancelRefresh()
-            pager.setCurrentItem(index, false)
-            post(::selectCurrentPage)
-            PhoneUi.toast(activity, "已推荐新内容，向下滑可找回已看视频")
-            return true
-        }
-        return false
-    }
-
+    /** 默认网络刷新保留当前位置以前的项，后续内容直接替换为响应，不按作品编号过滤。 */
     fun finishRefresh(fresh: List<Series>): List<Series> {
         val pending = refreshPending
         cancelRefresh()
         if (closed || !pending || activeChannel != activity.homeFeedChannelPhone) return fresh
-        val consumed = seenSeriesIds()
         val hidden = activity.phoneLibrary.hidden()
-        val candidates = fresh.filter { it.id !in consumed && it.id !in hidden }
         val previous = items.take(pager.currentItem + 1)
-        val previousId = items.getOrNull(pager.currentItem)?.id.orEmpty()
-        val seen = HashSet<String>()
-        val next = ArrayList<Series>()
-        for (series in previous) {
-            if (series.id !in hidden && seen.add(series.id)) next.add(series)
-        }
-        val firstNewIndex = next.size
-        for (series in candidates) {
-            if (series.id !in hidden && seen.add(series.id)) next.add(series)
-        }
-        historyPrefix = next.take(firstNewIndex)
-        val anchor = next.getOrNull(firstNewIndex)?.id ?: previousId
-        replaceItems(next, anchor)
-        if (selectedId != anchor) previewState = null
+        val candidates = fresh.filter { it.id !in hidden }
+        val next = previous + candidates
+        val target = if (candidates.isNotEmpty()) previous.size else pager.currentItem
+        // 刷新明确跳到插入点，不能按重复作品编号寻找锚点。
+        replaceItems(next, pager.currentItem)
+        if (items.isNotEmpty() && pager.currentItem != target) pager.setCurrentItem(target, false)
         post(::selectCurrentPage)
-        if (firstNewIndex < next.size) {
-            PhoneUi.toast(activity, if (firstNewIndex > 0) "已推荐新内容，向下滑可找回已看视频" else "已推荐新内容")
-        } else PhoneUi.toast(activity, "暂时没有新的推荐，已保留刚刚看过的剧")
-        return next.drop(firstNewIndex)
+        if (candidates.isNotEmpty()) {
+            PhoneUi.toast(activity, if (previous.isNotEmpty()) "已推荐新内容，向下滑可找回已看视频" else "已推荐新内容")
+        } else PhoneUi.toast(activity, "暂时没有新的推荐，已保留当前内容")
+        return next
     }
 
     fun currentSeriesId(): String = if (activeChannel == activity.homeFeedChannelPhone)
@@ -393,45 +358,35 @@ internal class PortraitImmersiveHome(
 
     /** 与官方 b3/h3 一样带上未消费候选，避免刷新再次发回已经在列表里的推荐组。 */
     fun recommendationMaterials(): List<RecommendationMaterial> = if (activeChannel == activity.homeFeedChannelPhone)
-        items.drop(pager.currentItem).map { RecommendationMaterial.fromSeries(it) } else emptyList()
+        consumption.materials(items.drop(pager.currentItem + 1)) else emptyList()
 
     fun cancelRefresh() {
         refreshPending = false
         updateHeader(false)
     }
 
-    fun seenSeriesIds(): Set<String> {
-        if (activeChannel != activity.homeFeedChannelPhone) return emptySet()
-        val result = activity.phoneLibrary.recommendationHistory(activity.phoneFeedAccount(), activeChannel)
-            .mapTo(LinkedHashSet()) { it.seriesId }
-        result.addAll(viewedSeriesIds)
-        val current = items.getOrNull(pager.currentItem)
-        if (current != null) result.add(current.id)
-        return result
-    }
-
     private fun selectCurrentPage() {
         if (closed || !isAttachedToWindow || pager.scrollState == ViewPager2.SCROLL_STATE_DRAGGING) return
         val series = items.getOrNull(pager.currentItem) ?: return
         val settled = pager.scrollState == ViewPager2.SCROLL_STATE_IDLE
-        val loadMore = settled && (settledId != series.id || pageDragged)
+        val loadMore = settled && (settledEntry !== series || pageDragged)
         if (settled) {
             renderPosition = pager.currentItem.toFloat()
-            settledId = series.id
             pageDragged = false
             if (active) {
-                viewedSeriesIds.add(series.id)
-                val candidates = items.drop(pager.currentItem + 1).filter { it.id !in viewedSeriesIds }.take(120)
-                activity.phoneLibrary.recordRecommendationExposure(series, candidates, activity.phoneFeedAccount(), activeChannel)
+                settledEntry = series
+                consumption.record(series)
+                recordLandingCandidate()
             }
         }
-        if (selectedId != series.id || previewState?.seriesId != series.id) {
-            val previousIndex = items.indexOfFirst { it.id == selectedId }
+        if (selectedEntry !== series || previewState?.seriesId != series.id) {
+            val previousIndex = items.indexOfFirst { it === selectedEntry }
             if (previousIndex >= 0 && previousIndex != pager.currentItem) {
                 feedDirection = if (pager.currentItem > previousIndex) 1 else -1
             }
+            if (selectedId != series.id) previewState = null
             selectedId = series.id
-            previewState = null
+            selectedEntry = series
             title.text = series.title
             updateIntroduction(series)
             updateMetadata(series)
@@ -452,6 +407,18 @@ internal class PortraitImmersiveHome(
             activity.loadMorePhone()
         }
         if (settled) showSwipeHint()
+    }
+
+    private fun recordLandingCandidate() {
+        if (activeChannel != HomeFeedChannel.RECOMMEND) return
+        val position = pager.currentItem + 1
+        if (position <= landingPosition) return
+        val candidate = items.getOrNull(position) ?: return
+        val context = activity.recommendationContextPhone ?: return
+        // 官方 LocalCacheStrategy 只向前推进候选位置，回滑不会重新写回已消费的下一条。
+        landingPosition = position
+        activity.phoneLibrary.recordRecommendationLanding(candidate, context,
+            activity.recommendationHasMorePhone, activity.phoneFeedAccount(), activeChannel)
     }
 
     private fun onRenderViewsChanged() {
@@ -491,13 +458,22 @@ internal class PortraitImmersiveHome(
         val height = renderLayer.height.toFloat()
         for (slot in renderSlots.values) {
             val state = slot.state
-            val index = items.indexOfFirst { it.id == state.seriesId }
+            val index = renderIndex(state)
             slot.container.visibility = if (index >= 0) View.VISIBLE else View.INVISIBLE
             // 备用纹理必须先在可绘制区域获得真实输出窗口；极低透明度避免横版画面边缘漏出备用画面。
             val preparing = !state.current && !state.rendered
             slot.container.alpha = if (preparing) .001f else 1f
             slot.container.translationY = if (preparing) 0f else (index - renderPosition) * height
         }
+    }
+
+    private fun renderIndex(state: TvHomePlayback.RenderView): Int {
+        val current = pager.currentItem
+        if (state.current && items.getOrNull(current)?.id == state.seriesId) return current
+        // 同一作品可以在服务端序列中再次出现，输出窗口绑定当前出现位置或最近的备用位置。
+        return items.indices.filter { items[it].id == state.seriesId && (state.current || it != current) }
+            .minByOrNull { kotlin.math.abs(it - current) * 2 + if ((it - current) * feedDirection > 0) 0 else 1 }
+            ?: -1
     }
 
     private fun onPreviewState(state: TvHomePlayback.State) {
@@ -845,7 +821,7 @@ internal class PortraitImmersiveHome(
         }
 
         override fun onBindViewHolder(holder: FeedHolder, position: Int) {
-            holder.page.bind(items[position])
+            holder.page.bind(items[position], position)
         }
 
         override fun onViewAttachedToWindow(holder: FeedHolder) {
@@ -863,6 +839,7 @@ internal class PortraitImmersiveHome(
     private inner class FeedPage : FrameLayout(activity) {
         val cover = ImageView(activity)
         private var series: Series? = null
+        private var position = RecyclerView.NO_POSITION
         var seriesId = ""
             private set
 
@@ -875,8 +852,9 @@ internal class PortraitImmersiveHome(
             setOnClickListener(this@PortraitImmersiveHome)
         }
 
-        fun bind(series: Series) {
+        fun bind(series: Series, position: Int) {
             this.series = series
+            this.position = position
             seriesId = series.id
             restoreCover()
             contentDescription = "${series.title}，轻点暂停或继续，上下滑动切换短剧"
@@ -889,8 +867,8 @@ internal class PortraitImmersiveHome(
         }
 
         fun updateCover() {
-            val rendered = playback.hasRenderedFrame(seriesId) &&
-                (seriesId != selectedId || previewState?.showCover == false)
+            val rendered = renderSlots.values.any { it.state.rendered && renderIndex(it.state) == position } &&
+                (position != pager.currentItem || previewState?.showCover == false)
             cover.visibility = if (rendered) View.GONE else View.VISIBLE
         }
     }

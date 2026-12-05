@@ -309,6 +309,34 @@ class RecommendationsTest {
     }
 
     @Test
+    fun serverRepeatedSeriesRemainInTheirOriginalPositions() {
+        val first = recommendationCell("3902").put("recommend_group_id", "group-first")
+        val repeated = recommendationCell("3902").put("recommend_group_id", "group-repeated")
+        val response = recommendationNext(true, 24)
+        response.getJSONObject("data").put("cell_view", JSONObject().put("cell_data", JSONArray().put(first).put(repeated)))
+        val page = RecommendationParser.next(response, RecommendationCursor("900", "session", "407"))
+        assertEquals(listOf("3902", "3902"), page.items.map { it.id })
+        assertEquals(listOf("group-first", "group-repeated"), page.items.map { it.recommendation?.groupId })
+        val context = RecommendationRequestContext("uuid", 1080,
+            materials = page.items.map(RecommendationMaterial::fromSeries))
+        val request = linkedMapOf("tab_type" to "16")
+        context.appendTo(request, refresh = false, initial = false)
+        assertEquals(listOf("group-first", "group-repeated"), context.filterIds)
+    }
+
+    @Test
+    fun filterMaterialsKeepTheOfficialQueueOrderAndRepeatedGroups() {
+        val info = "{\"rec_group_id\":901,\"content_type\":\"video\"}"
+        val material = RecommendationMaterial("3902", "group", info)
+        val context = RecommendationRequestContext("uuid", 1080, materials = listOf(material, material))
+        val endpoint = RecommendationEndpoint(recommendationNext(true, 24))
+        recommendationRepository(endpoint).recommendations(RecommendationCursor("900", "session", "407"), requestContext = context)
+        val request = endpoint.requests.single()
+        assertEquals("group,group", request.url.queryParameter("filter_ids"))
+        assertEquals(2, JSONArray(request.url.queryParameter("rec_filter_info_list")!!).length())
+    }
+
+    @Test
     fun aCursorCannotBeUsedForAnotherChannel() {
         val endpoint = RecommendationEndpoint()
         val repository = recommendationRepository(endpoint)

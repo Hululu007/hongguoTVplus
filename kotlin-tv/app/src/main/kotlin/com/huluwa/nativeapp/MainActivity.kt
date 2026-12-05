@@ -7235,6 +7235,8 @@ class MainActivity: Activity() {
         }
     fun phoneFeedAccount(): AccountCredentials? = repository.feedAccount
 
+    val recommendationContextPhone: RecommendationCursor? get() = phoneRecommendationContext
+
     fun recordFeedProgressPhone(progress: WatchProgress, account: AccountCredentials?, immediate: Boolean) {
         accountManager.recordFeedProgress(account,progress,immediate)
     }
@@ -7288,9 +7290,13 @@ class MainActivity: Activity() {
             phoneRecommendationCacheReady=saved!=null
         }
         if(phoneRecommendationCacheReady) return
-        phoneRecommendationItems=library.cachedRecommendations(repository.feedAccount,mode,channel)
-        // 落盘缓存只有展示数据，两种模式都需要重新请求以建立本次分页会话。
-        phoneRecommendationStarted=false
+        val landing=if(mode==PortraitHomeMode.IMMERSIVE) library.takeRecommendationLanding(repository.feedAccount,channel) else null
+        phoneRecommendationItems=if(landing!=null) listOf(landing.item)
+            else library.cachedRecommendations(repository.feedAccount,mode,channel)
+        phoneRecommendationContext=landing?.restoredContext
+        phoneRecommendationCursor=if(landing?.hasMore==true) landing.restoredContext else null
+        // 官方落地缓存交付默认首屏，沿缓存所属频道的上下文续页；没有缓存才请求 Open。
+        phoneRecommendationStarted=landing!=null
         phoneRecommendationCacheReady=true
     }
 
@@ -7370,23 +7376,17 @@ class MainActivity: Activity() {
         if(!finished && !more && previous.isNotEmpty()) return
         phoneHomeLoading=!finished
         phoneHomeRefreshing=!finished && !more
-        // 请求期间仍可继续刷剧，按交付时的真实消费记录过滤新候选，旧列表继续用于回滑。
-        val incoming=if(phoneRecommendationKey.mode==PortraitHomeMode.IMMERSIVE) {
-            val consumed=library.recommendationHistory(account,phoneRecommendationKey.channel).mapTo(hashSetOf()) { it.seriesId }
-            consumed.addAll(phoneImmersiveHome?.seenSeriesIds().orEmpty())
-            result.items.filter { it.id !in consumed }
-        } else result.items
-        // 每个阶段都是本批累计结果，相对加载前的快照合并，追加分页不会重排已显示的海报。
+        // 单列默认分支直接交付服务端顺序，不开启实验控制的本地会话去重。
         val combined=when {
-            more -> previous+incoming
-            refresh && phoneRecommendationKey.mode==PortraitHomeMode.IMMERSIVE -> incoming
-            else -> incoming+previous
+            more -> previous+result.items
+            refresh && phoneRecommendationKey.mode==PortraitHomeMode.IMMERSIVE -> result.items
+            else -> result.items+previous
         }
-        val unique=combined.distinctBy(Series::id)
+        val unique=if(phoneRecommendationKey.mode==PortraitHomeMode.IMMERSIVE) combined else combined.distinctBy(Series::id)
         if(phoneRecommendationKey.mode==PortraitHomeMode.IMMERSIVE) {
             phoneRecommendationItems=unique
             phoneRecommendationCursor=result.cursor
-            // 首批全为已看内容时，重试沿服务端游标继续，避免反复重开同一首屏。
+            // 服务端空页仍保留真实游标，点击重试继续下一页。
             if(finished && unique.isEmpty() && result.cursor!=null) phoneRecommendationFailedMore=true
         } else {
             // 首页按服务端游标继续分页，不因本地条数或重复批次丢弃续页位置。
@@ -7406,7 +7406,7 @@ class MainActivity: Activity() {
         if(finished && refresh && !more && phoneRecommendationKey.mode==PortraitHomeMode.IMMERSIVE) {
             phoneRecommendationItems=phoneImmersiveHome?.finishRefresh(result.items) ?: phoneRecommendationItems
         }
-        // 写入实际保留的候选，并保留该账号、频道的消费记录。
+        // 海报快照继续单独保存；刷剧只在真实选页后记录下一条落地候选。
         library.cacheRecommendations(phoneRecommendationItems,account,phoneRecommendationKey.mode,phoneRecommendationKey.channel)
         renderPhone()
         // 本批推荐展示后即可收起刷新圈。
@@ -7509,14 +7509,12 @@ class MainActivity: Activity() {
         val cursor=if(more) phoneRecommendationCursor ?: return
             else if(refresh && phoneRecommendationKey.mode==PortraitHomeMode.IMMERSIVE) phoneRecommendationContext else null
         val requestContext=if(phoneRecommendationKey.mode==PortraitHomeMode.IMMERSIVE) {
-            val history=library.recommendationHistory(repository.feedAccount,phoneRecommendationKey.channel)
-            val consumed=history.mapTo(hashSetOf()) { it.seriesId }
-            val candidates=phoneImmersiveHome?.recommendationMaterials()?.takeIf { it.isNotEmpty() }
-                ?: phoneRecommendationItems.filter { it.id !in consumed }.map { RecommendationMaterial.fromSeries(it) }
+            val materials=phoneImmersiveHome?.recommendationMaterials()?.takeIf { it.isNotEmpty() }
+                ?: phoneRecommendationItems.map { RecommendationMaterial.fromSeries(it) }
             PortraitRecommendationSession.request(phoneRecommendationKey.channel,resources.displayMetrics.widthPixels,
                 tabRequest=cursor==null || !cursor.bottomUnlimited).copy(
-                // 官方消费队列默认二十条；待播放候选完整回传，磁盘缓存容量不限制请求过滤范围。
-                materials=(history.takeLast(RecommendationMaterial.CONSUMED_RECORD_COUNT)+candidates).distinct(),
+                // 消费队列只属于当前频道视图，不能从跨启动历史补造过滤材料。
+                materials=materials,
                 accountKey=repository.feedAccount?.cacheKey ?: "guest",
                 firstScreenImpressionGids=phoneRecommendationContext?.firstScreenImpressionGids.orEmpty())
         } else null
@@ -9044,6 +9042,7 @@ class MainActivity: Activity() {
         artwork.clearPage()
         // 退后台/被系统回收前记录首页浏览位置：下次冷启动从上次刷到的剧继续显示。
         if(screen=="catalog" && library.isLoaded) persistSuixinSnapshot(position=homeScreen?.capturePosition() ?: homePosition)
+        if(!isChangingConfigurations) library.persistRecommendationLanding()
         library.flush()
         super.onStop()
     }
