@@ -12,8 +12,6 @@ import android.graphics.LinearGradient
 import android.graphics.Outline
 import android.graphics.Paint
 import android.graphics.Path
-import android.graphics.PorterDuff
-import android.graphics.PorterDuffColorFilter
 import android.graphics.RectF
 import android.graphics.Shader
 import android.os.Build
@@ -486,23 +484,32 @@ class PortraitGlassNavigation(context: Context, private val content: View, priva
     private fun updateGlassPaint(w: Int, h: Int) {
         paletteRevision = PortraitStyle.revision
         val dark = this.dark
-        activeTabPaint.colorFilter = PorterDuffColorFilter(
-            if (darkOverride == true) Color.rgb(151, 201, 110) else PortraitStyle.navigationSelected,
-            PorterDuff.Mode.SRC_IN,
-        )
-        // 实色底衬确保菜单始终有底板，磨砂层仅保留轻微背景色变化。
+        val activeColor = if (dark) Color.rgb(151, 201, 110) else Color.rgb(43, 96, 28)
+        val idleColor = if (darkOverride == true) Color.rgb(224, 227, 220) else PortraitStyle.text
+        val activeChannels = intArrayOf(Color.red(activeColor), Color.green(activeColor), Color.blue(activeColor))
+        val idleChannels = intArrayOf(Color.red(idleColor), Color.green(idleColor), Color.blue(idleColor))
+        val tint = ColorMatrix()
+        // 只将中性字色映射为绿色，保留黑白描影和透明度，避免局部着色把描影也染绿。
+        for (channel in 0..2) {
+            val scale = if (dark) activeChannels[channel] / idleChannels[channel].toFloat()
+                else (255 - activeChannels[channel]) / (255 - idleChannels[channel]).toFloat()
+            tint.array[channel * 6] = scale
+            tint.array[channel * 5 + 4] = if (dark) 0f else activeChannels[channel] - scale * idleChannels[channel]
+        }
+        activeTabPaint.colorFilter = ColorMatrixColorFilter(tint)
+        // 实色只用于背景尚未就绪时的兜底，正常绘制保留玻璃透射。
         surfacePaint.color = if (dark) Color.rgb(26, 29, 34) else Color.rgb(246, 249, 251)
         tintPaint.shader = LinearGradient(0f, 0f, 0f, h.toFloat(),
-            if (dark) intArrayOf(Color.argb(230, 32, 35, 40), Color.argb(220, 26, 29, 34),
-                Color.argb(226, 24, 28, 34), Color.argb(234, 30, 35, 41))
-            else intArrayOf(Color.argb(236, 250, 252, 254), Color.argb(224, 246, 249, 252),
-                Color.argb(222, 239, 244, 248), Color.argb(232, 244, 248, 252)),
+            if (dark) intArrayOf(Color.argb(178, 38, 40, 44), Color.argb(155, 28, 31, 35),
+                Color.argb(176, 24, 29, 35), Color.argb(190, 35, 41, 47))
+            else intArrayOf(Color.argb(120, 255, 255, 255), Color.argb(96, 236, 243, 247),
+                Color.argb(110, 198, 214, 226), Color.argb(128, 224, 234, 242)),
             floatArrayOf(0f, .26f, .72f, 1f), Shader.TileMode.CLAMP)
         sheenPaint.shader = LinearGradient(0f, 0f, 0f, h * .65f,
-            Color.argb(if (dark) 20 else 62, 255, 255, 255), Color.TRANSPARENT, Shader.TileMode.CLAMP)
+            Color.argb(if (dark) 25 else 100, 255, 255, 255), Color.TRANSPARENT, Shader.TileMode.CLAMP)
         rimPaint.shader = LinearGradient(0f, 0f, w.toFloat(), h.toFloat(),
-            if (dark) intArrayOf(Color.argb(122, 174, 187, 199), Color.argb(78, 122, 140, 155), Color.argb(120, 107, 125, 143))
-            else intArrayOf(Color.argb(116, 119, 139, 155), Color.argb(76, 139, 161, 178), Color.argb(128, 104, 126, 145)),
+            if (dark) intArrayOf(Color.argb(96, 174, 187, 199), Color.argb(44, 122, 140, 155), Color.argb(96, 107, 125, 143))
+            else intArrayOf(Color.argb(82, 119, 139, 155), Color.argb(44, 139, 161, 178), Color.argb(108, 104, 126, 145)),
             floatArrayOf(0f, .35f, 1f), Shader.TileMode.CLAMP)
         innerRimPaint.shader = LinearGradient(0f, 0f, 0f, h.toFloat(),
             if (dark) intArrayOf(Color.argb(75, 230, 237, 243), Color.argb(12, 255, 255, 255), Color.argb(35, 195, 209, 220))
@@ -510,8 +517,8 @@ class PortraitGlassNavigation(context: Context, private val content: View, priva
             floatArrayOf(0f, .5f, 1f), Shader.TileMode.CLAMP)
         // 选中底板保持中性玻璃，绿色仅用于选中项的图标与文字。
         selectionPaint.shader = LinearGradient(0f, 0f, 0f, h.toFloat(),
-            if (dark) intArrayOf(Color.argb(62, 204, 212, 221), Color.argb(52, 191, 201, 211), Color.argb(70, 177, 190, 203))
-            else intArrayOf(Color.argb(38, 70, 80, 92), Color.argb(44, 78, 90, 104), Color.argb(50, 86, 98, 112)),
+            if (dark) intArrayOf(Color.argb(35, 204, 212, 221), Color.argb(28, 191, 201, 211), Color.argb(42, 177, 190, 203))
+            else intArrayOf(Color.argb(34, 97, 102, 109), Color.argb(40, 117, 122, 129), Color.argb(46, 139, 144, 151)),
             floatArrayOf(0f, .5f, 1f), Shader.TileMode.CLAMP)
         selectionRimPaint.shader = LinearGradient(0f, 0f, 0f, h.toFloat(),
             if (dark) intArrayOf(Color.argb(50, 255, 255, 255), Color.argb(8, 255, 255, 255), Color.argb(22, 0, 0, 0))
@@ -525,8 +532,6 @@ class PortraitGlassNavigation(context: Context, private val content: View, priva
         updateDroplet()
         val shellSave = canvas.save()
         canvas.clipPath(glassPath)
-        // 背景采样尚未就绪、视频表面透明或硬件回退时也不会丢失底板。
-        canvas.drawRoundRect(glassBounds, height / 2f, height / 2f, surfacePaint)
         val hardwareShell = try {
             optics?.drawShell(canvas, dark) == true
         } catch (error: RuntimeException) {
@@ -534,7 +539,9 @@ class PortraitGlassNavigation(context: Context, private val content: View, priva
             false
         }
         if (!hardwareShell) {
-            blurred?.let { canvas.drawBitmap(it, null, backdropBounds, backdropPaint) }
+            val backdrop = blurred
+            if (backdrop != null) canvas.drawBitmap(backdrop, null, backdropBounds, backdropPaint)
+            else canvas.drawRoundRect(glassBounds, height / 2f, height / 2f, surfacePaint)
             val radius = height / 2f
             canvas.drawRoundRect(glassBounds, radius, radius, tintPaint)
             canvas.drawOval(sheenBounds, sheenPaint)
@@ -551,8 +558,8 @@ class PortraitGlassNavigation(context: Context, private val content: View, priva
                 false
             }
             val radius = dropletBounds.height() / 2f
-            // 交互时仍保留至少六成选中底板，水滴不会把菜单背后的海报直接露出。
-            selectionPaint.alpha = if (hardwareDroplet) ((1f - .35f * liquid) * 255f).roundToInt() else 255
+            // 水滴升起后淡出静态选中底板，避免灰色填充盖住放大和折射细节。
+            selectionPaint.alpha = if (hardwareDroplet) ((1f - .9f * liquid) * 255f).roundToInt() else 255
             canvas.drawRoundRect(dropletBounds, radius, radius, selectionPaint)
             canvas.drawRoundRect(dropletBounds, radius, radius, selectionRimPaint)
         }

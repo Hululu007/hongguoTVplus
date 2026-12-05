@@ -144,6 +144,13 @@ object PortraitUi {
             (nav.findViewWithTag<View>("nav-label:${tab.key}") as? TextView)?.apply {
                 setTextColor(color)
                 setTypeface(null, if (selected) Typeface.BOLD else Typeface.NORMAL)
+                // 在字形周围补充轻微反差，保留透明玻璃的背景变化而不遮住整条底栏。
+                if (nav is PortraitGlassNavigation) {
+                    val darkGlass = immersive || PortraitStyle.isDark
+                    val halo = if (darkGlass) Color.argb(210, 0, 0, 0) else Color.argb(220, 255, 255, 255)
+                    val density = resources.displayMetrics.density
+                    setShadowLayer(1.2f * density, 0f, .35f * density, halo)
+                }
             }
         }
     }
