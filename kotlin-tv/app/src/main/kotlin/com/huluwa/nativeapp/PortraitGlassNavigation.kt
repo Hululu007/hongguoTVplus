@@ -221,10 +221,10 @@ class PortraitGlassNavigation(context: Context, private val content: View, priva
         val dark = darkOverride ?: PortraitStyle.isDark
         // 深色玻璃降低白色高光并加深透射层，浅色继续保留原来的冷色折射。
         tintPaint.shader = LinearGradient(0f, 0f, 0f, h.toFloat(),
-            if (dark) intArrayOf(Color.argb(178, 38, 40, 44), Color.argb(155, 28, 31, 35),
-                Color.argb(176, 24, 29, 35), Color.argb(190, 35, 41, 47))
-            else intArrayOf(Color.argb(90, 255, 255, 255), Color.argb(54, 236, 243, 247),
-                Color.argb(78, 180, 198, 212), Color.argb(94, 216, 228, 237)),
+            if (dark) intArrayOf(Color.argb(188, 38, 40, 44), Color.argb(165, 28, 31, 35),
+                Color.argb(186, 24, 29, 35), Color.argb(200, 35, 41, 47))
+            else intArrayOf(Color.argb(100, 255, 255, 255), Color.argb(64, 236, 243, 247),
+                Color.argb(88, 180, 198, 212), Color.argb(104, 216, 228, 237)),
             floatArrayOf(0f, .26f, .72f, 1f), Shader.TileMode.CLAMP)
         sheenPaint.shader = LinearGradient(0f, 0f, 0f, h * .65f,
             Color.argb(if (dark) 25 else 100, 255, 255, 255), Color.TRANSPARENT, Shader.TileMode.CLAMP)
