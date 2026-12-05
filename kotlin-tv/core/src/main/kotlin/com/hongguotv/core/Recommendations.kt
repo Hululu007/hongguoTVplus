@@ -24,6 +24,9 @@ data class RecommendationMaterial(
         .apply { if (recFilterInfo.isNotBlank()) put("rec_filter_info", JSONObject(recFilterInfo)) }
 
     companion object {
+        // 官方 VideoFeedFiterIdsCountConfig 的默认消费记录窗口。
+        const val CONSUMED_RECORD_COUNT = 20
+
         fun fromSeries(series: Series): RecommendationMaterial = series.recommendation ?: RecommendationMaterial(series.id)
 
         fun fromJson(value: JSONObject): RecommendationMaterial? {
@@ -135,13 +138,16 @@ internal object RecommendationParser {
     }
 
     private fun filterInfo(row: JSONObject): JSONObject? {
-        val raw = row.opt("rec_filter_info").takeUnless { it == JSONObject.NULL }
-            ?: row.optJSONObject("cell_extra_data")?.opt("rec_filter_info")
-        return when (raw) {
-            is JSONObject -> raw
-            is String -> runCatching { JSONObject(raw) }.getOrNull()
-            else -> null
+        val sources = listOf(row.opt("rec_filter_info"), row.optJSONObject("cell_extra_data")?.opt("rec_filter_info"))
+        for (raw in sources) {
+            val info = when (raw) {
+                is JSONObject -> raw
+                is String -> runCatching { JSONObject(raw) }.getOrNull()
+                else -> null
+            }
+            if (info != null) return info
         }
+        return null
     }
 
     private fun collectFilterInfos(cells: List<JSONObject>, depth: Int = 0): List<String> {
@@ -172,20 +178,26 @@ internal object RecommendationParser {
             if (item != null) out.add(withMaterial(item, detail, video, cell, *ancestors.toTypedArray()))
             for (child in rows(detail.opt("video_detail_list"))) {
                 val nested = series(child)
-                if (nested != null) out.add(withMaterial(nested, child, video, cell, *ancestors.toTypedArray()))
+                if (nested != null) out.add(withMaterial(nested, child, detail, video, cell, *ancestors.toTypedArray()))
             }
         }
-        for (detail in rows(cell.optJSONObject("video_detail")?.opt("video_detail_list"))) {
-            val item = series(detail)
+        val detail = cell.optJSONObject("video_detail")
+        if (detail != null) {
+            val item = series(detail, cell)
             if (item != null) out.add(withMaterial(item, detail, cell, *ancestors.toTypedArray()))
+            for (child in rows(detail.opt("video_detail_list"))) {
+                val nested = series(child)
+                if (nested != null) out.add(withMaterial(nested, child, detail, cell, *ancestors.toTypedArray()))
+            }
         }
         for (book in rows(cell.opt("book_data"))) {
             val id = book.str("book_id")
             val title = seriesTitle(book.str("book_name"))
             if (id == "0" || !id.matches(Regex("[0-9]{1,30}")) || title.isBlank()) continue
             val count = book.optInt("serial_count", 0)
-            out.add(Series(id, title, cleanUrl(book.str("thumb_url")), book.str("abstract"),
-                if (count > 0) "全 $count 集" else ""))
+            val item = Series(id, title, cleanUrl(book.str("thumb_url")), book.str("abstract"),
+                if (count > 0) "全 $count 集" else "")
+            out.add(withMaterial(item, book, cell, *ancestors.toTypedArray()))
         }
         for (child in rows(cell.opt("cell_data"))) collect(child, out, depth + 1, listOf(cell) + ancestors)
     }
@@ -253,15 +265,15 @@ internal object RecommendationParser {
     fun next(root: JSONObject, previous: RecommendationCursor): RecommendationPage {
         val data = root.optJSONObject("data") ?: throw IOException("${previous.channel.label}分页数据暂不可用")
         val items = mutableListOf<Series>()
-        val cell = data.optJSONObject("cell_view")
-        if (cell != null) collect(cell, items)
+        val cells = listOfNotNull(data.optJSONObject("cell_view")) + rows(data.opt("cell_view_list"))
+        for (cell in cells) collect(cell, items)
         val offset = data.optLong("next_offset", 0L)
         // 官方直接写回响应会话，空字符串也会清除旧会话；has_more 独立于偏移是否增长。
         val context = previous.copy(offset = offset, sessionId = data.str("session_id"),
-            recFilterInfos = collectFilterInfos(listOfNotNull(cell)))
+            recFilterInfos = collectFilterInfos(cells))
         val cursor = if (data.optBoolean("has_more", false)) context else null
         val unique = items.distinctBy(Series::id)
-        val diagnostic = "tab=${previous.channel.tabType} change=${cell != null} cells=${rows(cell?.opt("cell_data")).size} " +
+        val diagnostic = "tab=${previous.channel.tabType} change=${cells.isNotEmpty()} cells=${cells.size} " +
             "parsed=${unique.size} hasMore=${data.optBoolean("has_more", false)} offset=${previous.offset} next=$offset"
         return RecommendationPage(unique, cursor, diagnostic, context)
     }

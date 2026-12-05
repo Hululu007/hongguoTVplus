@@ -187,6 +187,61 @@ class RecommendationsTest {
     }
 
     @Test
+    fun nestedDetailsKeepTheParentRecommendationGroupAndFilterInfoOnTheNextRequest() {
+        val info = JSONObject().put("rec_group_id", 901)
+            .put("content_type", "video").put("filter_id_map", JSONObject().put("series_id", "3902"))
+        val nested = JSONObject().put("series_id", "3902").put("series_title", "嵌套推荐剧集")
+        val detail = JSONObject().put("recommend_group_id", "group-parent")
+            .put("video_detail_list", JSONArray().put(nested))
+        val response = recommendationNext(true, 24)
+        response.getJSONObject("data").getJSONObject("cell_view")
+            .put("video_data", JSONObject().put("video_detail", detail))
+            .put("cell_extra_data", JSONObject().put("rec_filter_info", info))
+        val endpoint = RecommendationEndpoint(response, recommendationNext(false, 0))
+        val repository = recommendationRepository(endpoint)
+        val page = repository.recommendations(RecommendationCursor("900", "session", "407"))
+        val material = RecommendationMaterial.fromSeries(page.items.single())
+        assertEquals("group-parent", material.groupId)
+        assertEquals(901L, JSONObject(material.recFilterInfo).getLong("rec_group_id"))
+        repository.recommendations(page.cursor, requestContext = RecommendationRequestContext("session-uuid", 1080,
+            materials = listOf(material)))
+        val request = endpoint.requests[1]
+        assertEquals("group-parent", request.url.queryParameter("filter_ids"))
+        val sentInfo = JSONArray(request.url.queryParameter("rec_filter_info_list")!!).getJSONObject(0)
+        assertEquals("3902", sentInfo.getJSONObject("filter_id_map").getString("series_id"))
+    }
+
+    @Test
+    fun listResponsesKeepTheirItemsMetadataAndServerContinuation() {
+        val first = recommendationCell("3902").put("recommend_group_id", "group-1")
+        val second = recommendationCell("3903").put("recommend_group_id", "group-2")
+        val response = recommendationNext(true, 24)
+        response.getJSONObject("data").remove("cell_view")
+        response.getJSONObject("data").put("cell_view_list", JSONArray().put(first).put(second))
+        val page = RecommendationParser.next(response, RecommendationCursor("900", "session", "407"))
+        assertEquals(listOf("3902", "3903"), page.items.map { it.id })
+        assertEquals(listOf("group-1", "group-2"), page.items.map { it.recommendation?.groupId })
+        assertEquals(24L, page.cursor?.offset)
+        assertEquals("new-session", page.cursor?.sessionId)
+    }
+
+    @Test
+    fun bookCardsInheritTheirCellFilterInfoEvenWhenTheDirectFieldIsNull() {
+        val info = JSONObject().put("rec_group_id", 902).put("content_type", "book")
+        val response = recommendationNext(false, 0)
+        val cell = response.getJSONObject("data").getJSONObject("cell_view")
+        cell.remove("video_data")
+        cell.put("recommend_group_id", "group-book").put("rec_filter_info", JSONObject.NULL)
+            .put("cell_extra_data", JSONObject().put("rec_filter_info", info.toString()))
+            .put("book_data", JSONArray().put(JSONObject().put("book_id", "3904").put("book_name", "卡片推荐剧集")))
+        val page = RecommendationParser.next(response, RecommendationCursor("900", "session", "407"))
+        val material = RecommendationMaterial.fromSeries(page.items.single())
+        assertEquals("group-book", material.groupId)
+        assertEquals(902L, JSONObject(material.recFilterInfo).getLong("rec_group_id"))
+        assertEquals(1, page.context?.recFilterInfos?.size)
+    }
+
+    @Test
     fun aCursorCannotBeUsedForAnotherChannel() {
         val endpoint = RecommendationEndpoint()
         val repository = recommendationRepository(endpoint)

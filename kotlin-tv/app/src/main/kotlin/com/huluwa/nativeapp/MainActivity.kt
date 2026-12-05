@@ -7359,21 +7359,24 @@ class MainActivity: Activity() {
         if(!finished && !more && previous.isNotEmpty()) return
         phoneHomeLoading=!finished
         phoneHomeRefreshing=!finished && !more
+        // 请求期间仍可继续刷剧，按交付时的真实消费记录过滤新候选，旧列表继续用于回滑。
+        val incoming=if(phoneRecommendationKey.mode==PortraitHomeMode.IMMERSIVE) {
+            val consumed=library.recommendationHistory(account,phoneRecommendationKey.channel).mapTo(hashSetOf()) { it.seriesId }
+            consumed.addAll(phoneImmersiveHome?.seenSeriesIds().orEmpty())
+            result.items.filter { it.id !in consumed }
+        } else result.items
         // 每个阶段都是本批累计结果，相对加载前的快照合并，追加分页不会重排已显示的海报。
         val combined=when {
-            more -> previous+result.items
-            refresh && phoneRecommendationKey.mode==PortraitHomeMode.IMMERSIVE -> result.items
-            else -> result.items+previous
+            more -> previous+incoming
+            refresh && phoneRecommendationKey.mode==PortraitHomeMode.IMMERSIVE -> incoming
+            else -> incoming+previous
         }
-        var unique=combined.distinctBy(Series::id)
+        val unique=combined.distinctBy(Series::id)
         if(phoneRecommendationKey.mode==PortraitHomeMode.IMMERSIVE) {
-            if(!more && !refresh) {
-                val consumed=library.recommendationHistory(account,phoneRecommendationKey.channel).mapTo(hashSetOf()) { it.seriesId }
-                val playing=phoneImmersiveHome?.currentSeriesId().orEmpty()
-                unique=unique.filter { it.id==playing || it.id !in consumed }
-            }
             phoneRecommendationItems=unique
             phoneRecommendationCursor=result.cursor
+            // 首批全为已看内容时，重试沿服务端游标继续，避免反复重开同一首屏。
+            if(finished && unique.isEmpty() && result.cursor!=null) phoneRecommendationFailedMore=true
         } else {
             // 首页按服务端游标继续分页，不因本地条数或重复批次丢弃续页位置。
             phoneRecommendationItems=unique
@@ -7495,12 +7498,13 @@ class MainActivity: Activity() {
             else if(refresh && phoneRecommendationKey.mode==PortraitHomeMode.IMMERSIVE) phoneRecommendationContext else null
         val requestContext=if(phoneRecommendationKey.mode==PortraitHomeMode.IMMERSIVE) {
             val history=library.recommendationHistory(repository.feedAccount,phoneRecommendationKey.channel)
+            val consumed=history.mapTo(hashSetOf()) { it.seriesId }
             val candidates=phoneImmersiveHome?.recommendationMaterials()?.takeIf { it.isNotEmpty() }
-                ?: phoneRecommendationItems.map { RecommendationMaterial.fromSeries(it) }
+                ?: phoneRecommendationItems.filter { it.id !in consumed }.map { RecommendationMaterial.fromSeries(it) }
             PortraitRecommendationSession.request(phoneRecommendationKey.channel,resources.displayMetrics.widthPixels,
                 tabRequest=cursor==null || !cursor.bottomUnlimited).copy(
-                // 官方消费过滤默认保留最近十条；最近曝光开关默认关闭，不能拿跨进程历史冒充。
-                materials=(history.takeLast(10)+candidates).distinct(),
+                // 官方消费队列默认二十条；待播放候选完整回传，磁盘缓存容量不限制请求过滤范围。
+                materials=(history.takeLast(RecommendationMaterial.CONSUMED_RECORD_COUNT)+candidates).distinct(),
                 firstScreenImpressionGids=phoneRecommendationContext?.firstScreenImpressionGids.orEmpty())
         } else null
         // 海报刷新有有效旧游标时才沿用续页位置；缓存恢复或末页刷新采用新游标。

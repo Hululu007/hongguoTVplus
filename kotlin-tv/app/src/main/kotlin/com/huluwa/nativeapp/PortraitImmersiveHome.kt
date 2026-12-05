@@ -60,6 +60,9 @@ internal class PortraitImmersiveHome(
     private var items: List<Series> = emptyList()
     private var historyPrefix: List<Series> = emptyList()
     private val viewedSeriesIds = LinkedHashSet<String>()
+    private data class ChannelPosition(val prefix: List<Series>, val viewed: Set<String>, val anchor: String)
+    private val channelPositions = mutableMapOf<HomeFeedChannel, ChannelPosition>()
+    private var restoredAnchor = ""
     private var pageDragged = false
     private var refreshPending = false
     private var activeChannel = activity.homeFeedChannelPhone
@@ -247,17 +250,21 @@ internal class PortraitImmersiveHome(
 
     fun update(loading: Boolean) {
         if (closed) return
-        if (activeChannel != activity.homeFeedChannelPhone) resetFeed()
+        if (activeChannel != activity.homeFeedChannelPhone) resetFeed(preserveChannels = true)
         if (!loading) refreshPending = false
         updateHeader(loading && activity.homeFeedRefreshingPhone)
-        val anchor = items.getOrNull(pager.currentItem)?.id ?: selectedId
+        val anchor = items.getOrNull(pager.currentItem)?.id ?: restoredAnchor.ifBlank { selectedId }
         val next = ArrayList<Series>()
         val seen = HashSet<String>()
         val hidden = activity.phoneLibrary.hidden()
+        val consumed = seenSeriesIds()
+        val retained = (historyPrefix + items).mapTo(hashSetOf()) { it.id }
         for (series in historyPrefix + activity.recommendationItemsPhone) {
-            if (series.id !in hidden && seen.add(series.id)) next.add(series)
+            if (series.id in hidden || series.id in consumed && series.id !in retained && series.id != anchor) continue
+            if (seen.add(series.id)) next.add(series)
         }
         replaceItems(next, anchor)
+        if (items.isNotEmpty()) restoredAnchor = ""
         information.visibility = if (items.isEmpty()) View.GONE else View.VISIBLE
         message.visibility = if (items.isEmpty()) View.VISIBLE else View.GONE
         message.text = when {
@@ -270,12 +277,19 @@ internal class PortraitImmersiveHome(
         else post(::selectCurrentPage)
     }
 
-    /** 账号、模式或频道切换时丢弃本次刷剧会话。 */
-    fun resetFeed() {
+    /** 频道切换保留浏览位置和回滑历史；账号或模式重置时清理全部频道状态。 */
+    fun resetFeed(preserveChannels: Boolean = false) {
         if (closed) return
+        if (preserveChannels) {
+            channelPositions[activeChannel] = ChannelPosition(items.take(pager.currentItem + 1),
+                viewedSeriesIds.toSet(), items.getOrNull(pager.currentItem)?.id.orEmpty())
+        } else channelPositions.clear()
         activeChannel = activity.homeFeedChannelPhone
-        historyPrefix = emptyList()
+        val saved = channelPositions[activeChannel]
+        historyPrefix = saved?.prefix.orEmpty()
         viewedSeriesIds.clear()
+        viewedSeriesIds.addAll(saved?.viewed.orEmpty())
+        restoredAnchor = saved?.anchor.orEmpty()
         pageDragged = false
         selectedId = ""
         settledId = ""
@@ -376,7 +390,7 @@ internal class PortraitImmersiveHome(
 
     /** 与官方 b3/h3 一样带上未消费候选，避免刷新再次发回已经在列表里的推荐组。 */
     fun recommendationMaterials(): List<RecommendationMaterial> = if (activeChannel == activity.homeFeedChannelPhone)
-        items.drop(pager.currentItem).take(120).map { RecommendationMaterial.fromSeries(it) } else emptyList()
+        items.drop(pager.currentItem).map { RecommendationMaterial.fromSeries(it) } else emptyList()
 
     fun cancelRefresh() {
         refreshPending = false
