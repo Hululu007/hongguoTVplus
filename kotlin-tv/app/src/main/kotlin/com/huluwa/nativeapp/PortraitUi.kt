@@ -68,12 +68,18 @@ object PortraitUi {
     /** 内容铺满页面，胶囊导航悬浮于内容之上。滚动页自行预留底部空间。 */
     fun scaffold(activity: Activity, activeTab: String, onTab: (String) -> Unit, previousTab: String? = null, immersive: Boolean = false): Triple<FrameLayout, LinearLayout, LinearLayout> {
         PortraitStyle.refresh(activity)
-        val root = FrameLayout(activity).apply { setBackgroundColor(if (immersive) Color.BLACK else PortraitStyle.background) }
+        val root = FrameLayout(activity).apply {
+            setBackgroundColor(if (immersive) Color.BLACK else PortraitStyle.background)
+            // 液态水滴可略微越过导航栏边缘，页面仍受窗口边界约束。
+            clipChildren = false
+            clipToPadding = false
+        }
         val content = column(activity)
         root.addView(content, FrameLayout.LayoutParams(-1, -1))
         val nav = PortraitGlassNavigation(activity, content, if (immersive) true else null).apply {
             gravity = Gravity.CENTER_VERTICAL
             setPadding(dp(activity, 4), dp(activity, 3), dp(activity, 4), dp(activity, 3))
+            onItemSelected = { index -> onTab(TABS[index].key) }
         }
         TABS.forEach { tab ->
             val item = column(activity).apply {
@@ -129,9 +135,10 @@ object PortraitUi {
         )
         TABS.forEach { tab ->
             val selected = tab.key == selectedTab
-            val color = if (immersive) {
-                if (selected) Color.rgb(151, 201, 110) else Color.rgb(224, 227, 220)
-            } else if (selected) PortraitStyle.navigationSelected else PortraitStyle.text
+            // 基础图标保持中性色，选中色由玻璃导航按水滴覆盖区域逐像素叠加。
+            val color = if (immersive) Color.rgb(224, 227, 220)
+                else if (nav is PortraitGlassNavigation) PortraitStyle.text
+                else if (selected) PortraitStyle.navigationSelected else PortraitStyle.text
             nav.findViewWithTag<View>("nav-item:${tab.key}")?.isSelected = selected
             (nav.findViewWithTag<View>("nav-icon:${tab.key}") as? ImageView)?.setColorFilter(color)
             (nav.findViewWithTag<View>("nav-label:${tab.key}") as? TextView)?.apply {
