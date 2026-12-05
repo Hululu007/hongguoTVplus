@@ -7,7 +7,6 @@ import android.os.Handler
 import android.os.Looper
 import android.util.Log
 import com.hongguotv.core.*
-import java.security.MessageDigest
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 
@@ -347,12 +346,9 @@ class Library(context: Context) {
         homeWrites.submit(mapOf("home-${type.storedValue}" to { CatalogSnapshot.encode(retained, hasMore, now) }))
     }
 
-    /** 登录态只取摘要作为缓存分区，不把 Cookie 明文写入内容快照。 */
-    private fun feedCacheScope(account: AccountCredentials?): String {
-        val cookie = account?.cookie?.takeIf { it.isNotBlank() } ?: return "guest"
-        return MessageDigest.getInstance("SHA-256").digest(cookie.toByteArray(Charsets.UTF_8))
-            .joinToString("") { "%02x".format(it.toInt() and 255) }
-    }
+    /** 优先按已验证的用户身份分区，同一账号重新登录不丢失去重记录。 */
+    private fun feedCacheScope(account: AccountCredentials?): String =
+        account?.takeIf { it.cookie.isNotBlank() }?.cacheKey ?: "guest"
 
     private fun recommendationCacheKey(account: AccountCredentials?, mode: PortraitHomeMode, channel: HomeFeedChannel): String {
         val scope = feedCacheScope(account)
@@ -360,7 +356,16 @@ class Library(context: Context) {
         if (scope == "guest" && mode == PortraitHomeMode.POSTERS && channel == HomeFeedChannel.RECOMMEND) {
             return RECOMMENDATION_CACHE_KEY
         }
-        return "$RECOMMENDATION_CACHE_PREFIX$scope-${mode.name}-${channel.name}"
+        val key = "$RECOMMENDATION_CACHE_PREFIX$scope-${mode.name}-${channel.name}"
+        if (account != null && account.userId.isNotBlank() && key !in recommendationCaches) {
+            // 仅迁移当前已验证票据对应的旧快照，不从游客或其他账号导入消费记录。
+            val legacy = "$RECOMMENDATION_CACHE_PREFIX${account.copy(userId = "").cacheKey}-${mode.name}-${channel.name}"
+            recommendationCaches.remove(legacy)?.let { cache ->
+                recommendationCaches[key] = cache
+                homeWrites.submit(mapOf(key to { encodeRecommendations(cache) }, legacy to { null }))
+            }
+        }
+        return key
     }
 
     /** 手机首页按登录态、展示模式和频道保存展示数据，分页会话不落盘。 */

@@ -105,11 +105,13 @@ open class ContentRepository(
     val activeSigner: RemoteSigner get() = playbackAlgorithms?.signer ?: signer
     /** 同一份取址缓存、另一套传输：预取需要更短的超时，但必须和正式播放看到同一个缓存。 */
     fun childTransport(http: OkHttpClient) = ContentRepository(http, clock, signer, modelCache, playbackAlgorithms, playbackRecovery)
+        .also { it.feedAccountHolder = feedAccountHolder }
     /** 设置页在当前 Activity 内显式切换，不必等待 Activity 重建。 */
     fun selectPlaybackAlgorithm(algorithm: PlaybackAlgorithm) { playbackAlgorithms?.select(algorithm) }
     /** 播放缓存重建时替换 repository；新缓存会自动绑定最新算法。 */
     fun rebind(signer: RemoteSigner, algorithms: PlaybackAlgorithmPolicy?): ContentRepository =
         ContentRepository(http, clock, signer, modelCache, algorithms, playbackRecovery)
+            .also { it.feedAccountHolder = feedAccountHolder }
     /** 当前播放算法；纯内容请求为空。 */
     val playbackAlgorithm: PlaybackAlgorithm? get() = playbackAlgorithms?.algorithm
     private val site = "https://hongguoduanju.com"
@@ -141,12 +143,14 @@ open class ContentRepository(
     private fun text(url: String): String = text(url, null)
 
     /** [signed] 非空时用本机签名给出的地址与请求头；为空时按普通网页请求处理。 */
-    private fun text(url: String, signed: SignedRequest?, transport: OkHttpClient = http): String {
+    private fun text(url: String, signed: SignedRequest?, transport: OkHttpClient = http,
+        authenticated: Boolean = false): String {
         val request = Request.Builder().url(signed?.url ?: url).header("Accept-Language","zh-CN,zh;q=0.9")
         request.header("User-Agent", if (signed != null) activeSigner.profile().userAgent else VendorConstants.VIDEO_UA)
         signed?.headers?.forEach { (k,v) -> request.header(k,v) }
         signed?.body?.let { request.post(it.toRequestBody("application/json; charset=utf-8".toMediaType())) }
         return RequestScope.execute(transport.newCall(request.build())) { response ->
+            if (authenticated && response.code == 401) throw AccountSessionExpiredException()
             if (!response.isSuccessful) throw IOException("内容请求失败（HTTP ${response.code}）")
             val body = response.body ?: throw IOException("内容响应为空")
             if (body.contentLength() > 16*1024*1024) throw IOException("内容响应过大")
@@ -225,8 +229,25 @@ open class ContentRepository(
     /** 未显式传会话时的默认会话，供只取单页的调用方使用。 */
     private val rankDefaultSessions = mutableMapOf<RankBoard, RankSession>()
 
-    /** 登录账号凭据；推荐与手机榜单使用同一账号，为空保持游客。由界面层在账号变化时注入。 */
-    @Volatile var feedAccount: AccountCredentials? = null
+    private data class FeedAccountState(val account: AccountCredentials?, val generation: Long = 0)
+    private class FeedAccountHolder {
+        @Volatile var state = FeedAccountState(null)
+        val lock = Any()
+    }
+    private var feedAccountHolder = FeedAccountHolder()
+    private val feedAccountState get() = feedAccountHolder.state
+
+    /** 同一用户更新票据时保留会话；登录、退出和换号使旧游标失效。 */
+    var feedAccount: AccountCredentials?
+        get() = feedAccountState.account
+        set(value) {
+            synchronized(feedAccountHolder.lock) {
+                val previous = feedAccountState
+                val account = value?.takeIf { it.cookie.isNotBlank() }
+                val changed = previous.account?.cacheKey != account?.cacheKey
+                feedAccountHolder.state = FeedAccountState(account, previous.generation + if (changed) 1 else 0)
+            }
+        }
 
     /** 随心看首屏：书城推荐接口，返回卡片、试播集提示和服务端游标；offset>0 时按 tab 翻页口径续拉。 */
     fun suixinInitial(offset: Int = 0, unsignedFallback: Boolean = false): SuixinPage {
@@ -368,20 +389,29 @@ open class ContentRepository(
         if (cursor != null && cursor.channel != channel) {
             throw IllegalArgumentException("分页信息不属于当前频道，请刷新重试")
         }
-        val currentAccount = feedAccount
-        val account = if (currentAccount?.cookie.isNullOrBlank()) null else currentAccount
+        val state = feedAccountState
+        require(cursor == null || cursor.accountGeneration == null || cursor.accountGeneration == state.generation) {
+            "账号已变化，请重新加载推荐"
+        }
+        val account = state.account
+        require(requestContext == null || requestContext.accountKey == null ||
+            requestContext.accountKey == (account?.cacheKey ?: "guest")) {
+            "推荐过滤记录不属于当前账号，请重新加载"
+        }
         val filters = filterIds + requestContext?.filterIds.orEmpty()
-        if (cursor == null) {
+        val page = when {
             // 没有单元上下文时仍按本次刷新动作走 tab 请求，不能退回普通 Open 丢掉刷新原因。
-            return recommendationTabPage(channel, null, if (bottomTabRefresh) "1" else if (refresh) "1026" else "3",
+            cursor == null -> recommendationTabPage(channel, null,
+                if (bottomTabRefresh) "1" else if (refresh) "1026" else "3",
+                filters, account, bottomTabRefresh, requestContext)
+            !cursor.bottomUnlimited -> recommendationTabPage(channel, cursor,
+                if (bottomTabRefresh) "1" else "2", filters, account, bottomTabRefresh, requestContext)
+            else -> nextRecommendationPage(if (bottomTabRefresh) cursor.copy(offset = 0L) else cursor,
                 filters, account, bottomTabRefresh, requestContext)
         }
-        if (!cursor.bottomUnlimited) {
-            return recommendationTabPage(channel, cursor, if (bottomTabRefresh) "1" else "2", filters,
-                account, bottomTabRefresh, requestContext)
-        }
-        val continuation = if (bottomTabRefresh) cursor.copy(offset = 0L) else cursor
-        return nextRecommendationPage(continuation, filters, account, bottomTabRefresh, requestContext)
+        if (feedAccountState.generation != state.generation) throw IOException("账号已变化，已丢弃旧推荐响应")
+        return page.copy(cursor = page.cursor?.copy(accountGeneration = state.generation),
+            context = page.context?.copy(accountGeneration = state.generation))
     }
 
     /** 海报模式专用：首屏合并频道预加载和首批猜你喜欢，之后按改版前的游标规则加载。 */
@@ -460,14 +490,17 @@ open class ContentRepository(
         return checkNotNull(batch)
     }
 
-    private val accountCatalogHttp by lazy { http.newBuilder().cookieJar(okhttp3.CookieJar.NO_COOKIES).build() }
+    private val accountCatalogHttp by lazy { http.newBuilder().cookieJar(okhttp3.CookieJar.NO_COOKIES)
+        .followRedirects(false).followSslRedirects(false).build() }
 
     private fun catalogJson(url: String, values: Map<String, String>, account: AccountCredentials? = null): JSONObject {
         val guestSigned = activeSigner.signCatalog(url, values)
-        // 登录 Cookie 必须在游客签名头生成后覆盖；独立 CookieJar 防止旧游客票据再覆盖账号。
-        val signed = if (account == null) guestSigned else guestSigned.copy(headers = guestSigned.headers + ("Cookie" to account.cookie))
-        val raw = text(signed.url, signed, if (account == null) http else accountCatalogHttp)
+        // 账号会话与本机设备票据一起发送，独立传输避免 CookieJar 覆盖当前账号。
+        val signed = if (account == null) guestSigned else guestSigned.copy(headers = guestSigned.headers +
+            ("Cookie" to account.requestCookie(guestSigned.headers["Cookie"].orEmpty())))
+        val raw = text(signed.url, signed, if (account == null) http else accountCatalogHttp, authenticated = account != null)
         val root = runCatching { JSONObject(raw) }.getOrElse { throw IOException("内容接口数据格式异常", it) }
+        if (account != null) requireAccountSession(root)
         val code = root.str("code")
         if (code.isNotBlank() && code != "0") throw IOException("内容接口返回错误（code=$code）")
         return root
@@ -517,7 +550,7 @@ open class ContentRepository(
     @Synchronized
     open fun mobileRanking(contentId: String = "", boardId: String = "", cursor: MobileRankCursor? = null): MobileRankPage {
         val account = feedAccount?.takeIf { it.cookie.isNotBlank() }
-        if (mobileRankAccount != account) {
+        if (mobileRankAccount?.cacheKey != account?.cacheKey) {
             mobileRankAccount = account
             mobileRankAccountGeneration++
             mobileRankDirectory = null
@@ -1388,6 +1421,7 @@ open class ContentRepository(
     private fun boundPlayback(signer: RemoteSigner) = ContentRepository(
         http, clock, signer, modelCache.forSigner(signer), null, playbackRecovery.forSigner(signer),
     ).also { bound ->
+        bound.feedAccountHolder = feedAccountHolder
         synchronized(albumEpisodes) { bound.albumEpisodes.addAll(albumEpisodes) }
     }
 

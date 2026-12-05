@@ -171,6 +171,8 @@ class AccountManager(
     @Volatile private var generation = 0
     @Volatile private var closed = false
     private var credentials: AccountCredentials? = null
+    var loginRestored = false
+        private set
     private var profile: CloudProfile? = null
     private var cloudHistory = emptyList<CloudProgress>()
     private var historyOwnerId: String? = null
@@ -186,6 +188,36 @@ class AccountManager(
 
     /** 推荐个性化用的当前凭据；未登录为 null。 */
     val feedCredentials get() = credentials
+
+    /** 刷剧实际播放的检查点进入当前账号队列，预取与账号切换后的旧回调均不上传。 */
+    fun recordFeedProgress(account: AccountCredentials?, progress: WatchProgress, immediate: Boolean) {
+        if (account == null || account.cacheKey != credentials?.cacheKey) return
+        autoSyncProgress(progress, immediate)
+    }
+
+    /** 仅处理当前会话的明确失效，旧请求的失效结果不能退出后来登录的账号。 */
+    fun handleAccountFailure(account: AccountCredentials?, error: Throwable): Boolean {
+        if (error !is AccountSessionExpiredException) return false
+        val current = credentials
+        if (closed || account == null || current == null ||
+            current.cacheKey != account.cacheKey || current.cookie != account.cookie) return false
+        resetAutoSync()
+        generation++
+        busy = false
+        localSyncInProgress = false
+        onSyncStateChanged?.invoke()
+        credentials = null
+        profile = null
+        clearCloudHistory()
+        http.dispatcher.cancelAll()
+        status = "登录态已过期，请重新登录"
+        changed()
+        worker.execute {
+            runCatching { store.clear(); historyStore.clear() }
+                .onFailure { Log.w("HongguoTV", "清除过期账号缓存失败", it) }
+        }
+        return true
+    }
 
     val signedIn get() = credentials != null && profile != null
 
@@ -318,6 +350,8 @@ class AccountManager(
             }
             main.post {
                 if (closed || token != generation || syncToken != autoSyncGeneration) return@post
+                val failure = result.exceptionOrNull()
+                if (failure != null && handleAccountFailure(account, failure)) return@post
                 val retry = result.fold(
                     onSuccess = { synced ->
                         acceptUploadedProgress(synced.uploaded)
@@ -356,6 +390,10 @@ class AccountManager(
             main.post {
                 if (closed || token != generation) return@post
                 credentials = saved.getOrNull()
+                profile = credentials?.takeIf { it.userId.isNotBlank() }?.let {
+                    CloudProfile(it.userId, it.nickname.ifBlank { "红果用户" })
+                }
+                loginRestored = true
                 cached?.let {
                     cloudHistory = it.rows
                     historyOwnerId = it.ownerId
@@ -381,12 +419,23 @@ class AccountManager(
         changed()
         worker.execute {
             if (closed || token != generation) return@execute
-            val result = runCatching { client.profile(account) }
+            val result = runCatching {
+                val user = client.profile(account)
+                val verified = account.copy(userId = user.id, nickname = user.nickname)
+                if (verified != account) runCatching { store.save(verified) }
+                    .onFailure { Log.w("HongguoTV", "保存已验证账号资料失败", it) }
+                verified to user
+            }
             main.post {
                 if (closed || token != generation) return@post
                 busy = false
                 result
-                    .onSuccess { user ->
+                    .onSuccess { (verified, user) ->
+                        if (account.cacheKey != verified.cacheKey) {
+                            resetAutoSync()
+                            generation++
+                        }
+                        credentials = verified
                         if (historyOwnerId != null && historyOwnerId != user.id) {
                             clearCloudHistory()
                             worker.execute {
@@ -401,16 +450,10 @@ class AccountManager(
                     }
                     .onFailure { error ->
                         Log.w("HongguoTV", "Account validation failed", error)
-                        // token 过期，清除登录态
-                        credentials = null
-                        profile = null
-                        clearCloudHistory()
-                        worker.execute {
-                            runCatching { store.clear(); historyStore.clear() }
-                                .onFailure { Log.w("HongguoTV", "清除过期账号缓存失败", it) }
+                        if (!handleAccountFailure(account, error)) {
+                            status = "账号验证暂未完成，已保留登录态：${safeError(error)}"
+                            changed()
                         }
-                        status = "登录态已过期，请重新登录"
-                        changed()
                     }
             }
         }
@@ -441,6 +484,7 @@ class AccountManager(
                         changed()
                     }
                     .onFailure { error ->
+                        if (handleAccountFailure(account, error)) return@onFailure
                         historyError = "云端记录加载失败：${safeError(error)}"
                         status = historyError
                         changed()
@@ -488,6 +532,10 @@ class AccountManager(
                     changed()
                     onDone(synced.uploaded.size, synced.skipped.size, synced.failed.size)
                 }.onFailure { error ->
+                    if (handleAccountFailure(account, error)) {
+                        onDone(0, 0, rows.size)
+                        return@onFailure
+                    }
                     status = "同步未完成：${safeError(error)}"
                     Log.w("HongguoTV", "手动同步观看进度失败", error)
                     onDone(0, 0, rows.size)
@@ -711,13 +759,14 @@ class AccountManager(
         val device = client.registerDevice() ?: throw java.io.IOException("账号设备初始化失败")
         val next = web.copy(deviceId = device.deviceId, installId = device.installId)
         val account = client.profile(next)
-        return next to account
+        return next.copy(userId = account.id, nickname = account.nickname) to account
     }
 
     private fun acceptAccount(next: AccountCredentials, account: CloudProfile) {
         resetAutoSync()
         credentials = next
         profile = account
+        loginRestored = true
         clearCloudHistory()
         generation++
         worker.execute {
@@ -756,6 +805,7 @@ class AccountManager(
         if (busy || closed) return
         busy = true
         val token = generation
+        val account = credentials
         status = "正在连接红果账号…"
         changed()
         worker.execute {
@@ -765,6 +815,7 @@ class AccountManager(
                 if (closed || token != generation) return@post
                 busy = false
                 result.onSuccess(success).onFailure {
+                    if (handleAccountFailure(account, it)) return@onFailure
                     status = safeError(it)
                     changed()
                     failure(it)

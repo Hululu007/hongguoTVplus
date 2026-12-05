@@ -52,6 +52,8 @@ data class RecommendationRequestContext(
     val firstScreenImpressionGids: List<Long> = emptyList(),
     // 官方 VideoFeedBottomBarFilterConfig 默认关闭，仅其推荐频道实验支路追加未渲染单元。
     val mergeResponseFilterInfos: Boolean = false,
+    /** 本机请求归属检查，不作为官方接口参数发送。 */
+    val accountKey: String? = null,
 ) {
     val filterIds: Set<String> get() = materials.mapNotNullTo(linkedSetOf()) {
         it.filterId.takeIf(String::isNotBlank)
@@ -102,6 +104,8 @@ data class RecommendationCursor(
     val npsInsertRankJson: String = "",
     val firstScreenImpressionGids: List<Long> = emptyList(),
     val recFilterInfos: List<String> = emptyList(),
+    /** 仅在本进程内使用，防止登录、退出或换号后复用其他身份的服务端游标。 */
+    val accountGeneration: Long? = null,
 )
 data class RecommendationPage(
     val items: List<Series>,

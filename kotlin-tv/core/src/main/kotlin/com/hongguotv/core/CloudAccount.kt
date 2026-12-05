@@ -17,13 +17,36 @@ data class AccountCredentials(
     val deviceId: String = "",
     val installId: String = "",
     val device: Map<String, String> = emptyMap(),
+    /** 由账号资料接口确认的用户身份，与登录票据的更新周期独立。 */
+    val userId: String = "",
+    val nickname: String = "",
 ) {
+    /** 内容缓存只保存身份摘要，旧凭据未验证用户编号时仍按原 Cookie 摘要隔离。 */
+    val cacheKey: String get() {
+        val identity = if (userId.isNotBlank()) "user:$userId" else cookie
+        return java.security.MessageDigest.getInstance("SHA-256").digest(identity.toByteArray(Charsets.UTF_8))
+            .joinToString("") { "%02x".format(it.toInt() and 255) }
+    }
+
+    /** 账号会话覆盖同名游客字段，本机设备票据继续随请求携带。 */
+    fun requestCookie(deviceCookie: String = ""): String {
+        fun parse(value: String): Map<String, String> = value.split(';').mapNotNull { entry ->
+            val separator = entry.indexOf('=')
+            if (separator <= 0) null else entry.substring(0, separator).trim() to entry.substring(separator + 1).trim()
+        }.toMap()
+        val deviceValues = parse(deviceCookie)
+        val values = deviceValues.toMutableMap().apply { putAll(parse(cookie)) }
+        for (name in listOf("ttreq", "install_id")) deviceValues[name]?.let { values[name] = it }
+        return values.entries.joinToString("; ") { (name, value) -> "$name=$value" }
+    }
     fun toJson() =
         JSONObject()
             .put("cookie", cookie)
             .put("deviceId", deviceId)
             .put("installId", installId)
             .put("device", JSONObject(device))
+            .put("userId", userId)
+            .put("nickname", nickname)
             .toString()
 
     override fun toString() = "AccountCredentials([redacted])"
@@ -37,6 +60,8 @@ data class AccountCredentials(
                 json.str("deviceId"),
                 json.str("installId"),
                 device.keys().asSequence().associateWith { device.getString(it) },
+                json.str("userId"),
+                json.str("nickname"),
             )
         }
     }
@@ -58,7 +83,18 @@ data class CloudProgress(
     val episodeCount: Int = 0,
 )
 
+/** 只有服务端明确否定会话时才清除账号，普通网络失败保留本机登录态。 */
+class AccountSessionExpiredException : IOException("登录态已过期，请重新登录")
+
+internal fun requireAccountSession(root: JSONObject) {
+    val data = root.optJSONObject("data")
+    val messages = listOf(root.str("message"), root.str("description"),
+        data?.str("message").orEmpty(), data?.str("description").orEmpty())
+    if (messages.any { it.equals("session_expired", ignoreCase = true) }) throw AccountSessionExpiredException()
+}
+
 internal fun cloudResponse(response: okhttp3.Response): String {
+    if (response.code == 401) throw AccountSessionExpiredException()
     if (!response.isSuccessful) throw IOException("账号请求失败（HTTP ${response.code}）")
     val body = response.body ?: throw IOException("账号接口响应为空")
     val limit = 2 * 1024 * 1024L
@@ -100,7 +136,9 @@ data class CloudReservation(
  * 登录态本身与设备无关，但请求仍需设备身份与签名：这些由本机 [RemoteSigner]
  * 本地注册并计算，不依赖任何外部服务。
  */
-class CloudAccountClient(private val http: OkHttpClient, private val signer: RemoteSigner = RemoteSigner()) {
+class CloudAccountClient(http: OkHttpClient, private val signer: RemoteSigner = RemoteSigner()) {
+    private val http = http.newBuilder().cookieJar(okhttp3.CookieJar.NO_COOKIES)
+        .followRedirects(false).followSslRedirects(false).build()
     /** 账号初始化用的匿名设备档案；取本机已注册的设备身份。 */
     fun registerDevice(): DeviceRegister.Registered? {
         val profile = runCatching { signer.profile() }.getOrNull() ?: return null
@@ -130,9 +168,12 @@ class CloudAccountClient(private val http: OkHttpClient, private val signer: Rem
             else body
         val signed =
             signer.sign("https://api5-normal-sinfonlinea.fqnovel.com$path", device + params, wireBody)
-        val request = Request.Builder().url(signed.url).header("Cookie", credentials.cookie)
-            .header("User-Agent", signer.profile().userAgent)
+        val profile = signer.profile()
+        val deviceCookie = (profile.cookies + ("install_id" to profile.installId)).entries
+            .joinToString("; ") { (name, value) -> "$name=$value" }
+        val request = Request.Builder().url(signed.url).header("User-Agent", profile.userAgent)
         signed.headers.forEach { (k, v) -> request.header(k, v) }
+        request.header("Cookie", credentials.requestCookie(deviceCookie))
         if (wireBody != null)
             request.post(wireBody.toRequestBody("application/json; charset=utf-8".toMediaType()))
         if (gzip) request.header("Content-Encoding", "gzip")
@@ -142,6 +183,7 @@ class CloudAccountClient(private val http: OkHttpClient, private val signer: Rem
             else http
         return transport.newCall(request.build()).execute().use { response ->
             val json = JSONObject(cloudResponse(response))
+            requireAccountSession(json)
             val code = json.optInt("code", -1)
             if (code != 0) throw IOException("账号接口不可用（错误码 $code），请重新登录或稍后重试")
             json
@@ -153,7 +195,7 @@ class CloudAccountClient(private val http: OkHttpClient, private val signer: Rem
             json(credentials, "/reading/user/info/v1/").optJSONObject("data")
                 ?: throw IOException("账号资料为空")
         val id = data.str("biz_user_id")
-        if (id.isBlank()) throw IOException("登录态未通过账号验证，请重新登录")
+        if (id.isBlank() || id == "0") throw IOException("登录态未通过账号验证，请重新登录")
         return CloudProfile(id, data.str("user_name").ifBlank { "红果用户" })
     }
 
@@ -324,7 +366,10 @@ class CloudAccountClient(private val http: OkHttpClient, private val signer: Rem
             checkActive()
             result.fold(
                 onSuccess = { uploaded += batch },
-                onFailure = { failed += batch },
+                onFailure = { error ->
+                    if (error is AccountSessionExpiredException) throw error
+                    failed += batch
+                },
             )
         }
         return CloudProgressSyncResult(uploaded, skipped, failed)

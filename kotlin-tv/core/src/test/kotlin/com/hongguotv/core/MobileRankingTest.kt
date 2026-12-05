@@ -183,7 +183,9 @@ class MobileRankingTest {
         val repo = repository { request ->
             requests++
             assertEquals("1", request.url.queryParameter("user_is_login"))
-            assertEquals(cookie, request.header("Cookie"))
+            val sent = request.header("Cookie").orEmpty().split("; ").toSet()
+            assertTrue(sent.containsAll(cookie.split("; ")))
+            assertTrue("ttreq=fixture-guest" in sent)
             when (requests) {
                 1 -> plan(cell())
                 2 -> next(cell(id = "102", directory = false))
@@ -203,7 +205,7 @@ class MobileRankingTest {
         val logins = mutableListOf<String?>()
         val repo = repository { request ->
             logins += request.url.queryParameter("user_is_login")
-            if (logins.size == 2) assertEquals(cookie, request.header("Cookie"))
+            if (logins.size == 2) assertTrue(cookie in request.header("Cookie").orEmpty().split("; "))
             else assertFalse(request.header("Cookie").orEmpty().contains("fixture-account"))
             plan(cell())
         }

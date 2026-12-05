@@ -789,7 +789,7 @@ class MainActivity: Activity() {
             accountButton?.text=accountManager.accountLabel
             val previousRankAccount=repository.feedAccount
             repository.feedAccount=accountManager.feedCredentials
-            if(previousRankAccount!=repository.feedAccount) {
+            if(previousRankAccount?.cacheKey!=repository.feedAccount?.cacheKey) {
                 resetPhoneRankAccount()
                 resetPhoneRecommendationAccount()
             }
@@ -802,6 +802,8 @@ class MainActivity: Activity() {
             if(library.isLoaded && phoneLayout() && screen=="catalog" && (phoneTab=="mine" || phoneTab=="fav")) renderPhone()
             // 手机设置页里登录/退出：昵称与云端数量就是行标题，整页重画一次
             if(library.isLoaded && screen=="settings") refreshPhoneSettings()
+            if(accountManager.loginRestored && library.isLoaded && phoneLayout() && screen=="catalog" &&
+                phoneTab in setOf("home","rank")) renderPhone()
         }
         backdropView=ImageView(this).apply { scaleType=ImageView.ScaleType.FIT_XY; importantForAccessibility=View.IMPORTANT_FOR_ACCESSIBILITY_NO }
         loadBackdrop()
@@ -7016,8 +7018,12 @@ class MainActivity: Activity() {
         if(phoneTab=="detail" || phoneTab=="player") return
         screen="catalog"
         if(phoneTab=="home") {
+            if(!accountManager.loginRestored && immersiveHomePhone()) {
+                renderImmersiveHomePhone(waitingForAccount=true)
+                return
+            }
             preparePhoneRecommendations()
-            if(!phoneRecommendationStarted && !phoneHomeLoading && phoneRecommendationError.isBlank()) {
+            if(accountManager.loginRestored && !phoneRecommendationStarted && !phoneHomeLoading && phoneRecommendationError.isBlank()) {
                 loadPhoneRecommendations()
                 return
             }
@@ -7025,7 +7031,7 @@ class MainActivity: Activity() {
         if(phoneTab=="rank") {
             prepareMobileRankCachePhone()
             val key=mobileRankCacheKey()
-            if(!phoneRankLoading && key !in phoneMobileRankLoadedKeys && phoneMobileRankErrors[key].isNullOrBlank()) {
+            if(accountManager.loginRestored && !phoneRankLoading && key !in phoneMobileRankLoadedKeys && phoneMobileRankErrors[key].isNullOrBlank()) {
                 showPhoneRank()
                 return
             }
@@ -7152,7 +7158,7 @@ class MainActivity: Activity() {
             PortraitHomeMode.current()==PortraitHomeMode.IMMERSIVE
     }
 
-    private fun renderImmersiveHomePhone() {
+    private fun renderImmersiveHomePhone(waitingForAccount: Boolean=false) {
         if(!phoneCatalogViewsValid()) retainedPhoneCatalogs.clear()
         var feed=phoneImmersiveHome
         if(feed==null) {
@@ -7169,12 +7175,12 @@ class MainActivity: Activity() {
         }
         feed.visibility=View.VISIBLE
         phoneNavigationTab="home"
-        feed.update(phoneHomeLoading)
+        feed.update(phoneHomeLoading || waitingForAccount)
         updateImmersiveHomeActive()
     }
 
     private fun updateImmersiveHomeActive() {
-        phoneImmersiveHome?.setActive(foreground && hasWindowFocus() && immersiveHomePhone())
+        phoneImmersiveHome?.setActive(accountManager.loginRestored && foreground && hasWindowFocus() && immersiveHomePhone())
     }
 
     private var phoneHomeModePrompt: AlertDialog?=null
@@ -7229,6 +7235,10 @@ class MainActivity: Activity() {
         }
     fun phoneFeedAccount(): AccountCredentials? = repository.feedAccount
 
+    fun recordFeedProgressPhone(progress: WatchProgress, account: AccountCredentials?, immediate: Boolean) {
+        accountManager.recordFeedProgress(account,progress,immediate)
+    }
+
     val homeFeedRefreshingPhone: Boolean
         get() {
             return phoneHomeRefreshing
@@ -7256,6 +7266,7 @@ class MainActivity: Activity() {
     val recommendationErrorPhone get() = phoneRecommendationError
 
     private fun preparePhoneRecommendations() {
+        if(!accountManager.loginRestored) return
         val mode=PortraitHomeMode.current()
         val channel=if(mode==PortraitHomeMode.IMMERSIVE) phoneHomeFeedChannel else HomeFeedChannel.RECOMMEND
         val nextKey=PhoneRecommendationKey(mode,channel)
@@ -7354,7 +7365,7 @@ class MainActivity: Activity() {
         ticket: Int,
         account: AccountCredentials?,
     ) {
-        if(!phoneLayout() || ticket!=generation || screen!="catalog" || phoneTab!="home" || phoneDetailCollection || repository.feedAccount!=account) return
+        if(!phoneLayout() || ticket!=generation || screen!="catalog" || phoneTab!="home" || phoneDetailCollection || repository.feedAccount?.cacheKey!=account?.cacheKey) return
         // 已有内容时等刷新批次完整返回，再一次提交差异，避免多批数据反复移动封面。
         if(!finished && !more && previous.isNotEmpty()) return
         phoneHomeLoading=!finished
@@ -7429,7 +7440,7 @@ class MainActivity: Activity() {
         private fun accepts(): Boolean {
             return !isDestroyed && foreground && scope?.isCancelled!=true && ticket==generation &&
                 phoneLayout() && screen=="catalog" && phoneTab=="home" && !phoneDetailCollection &&
-                key==phoneRecommendationKey && repository.feedAccount==account
+                key==phoneRecommendationKey && repository.feedAccount?.cacheKey==account?.cacheKey
         }
 
         private fun partial(result: RecommendationPage) {
@@ -7454,6 +7465,7 @@ class MainActivity: Activity() {
 
         fun fail(problem: Throwable) {
             if(!accepts()) return
+            if(accountManager.handleAccountFailure(account,problem)) return
             phoneHomeLoading=false
             phoneHomeRefreshing=false
             phoneImmersiveHome?.cancelRefresh()
@@ -7492,7 +7504,7 @@ class MainActivity: Activity() {
     }
 
     private fun loadPhoneRecommendations(more: Boolean=false, refresh: Boolean=false) {
-        if(!phoneLayout() || screen!="catalog" || phoneTab!="home" || phoneHomeLoading || phoneDetailCollection) return
+        if(!accountManager.loginRestored || !phoneLayout() || screen!="catalog" || phoneTab!="home" || phoneHomeLoading || phoneDetailCollection) return
         preparePhoneRecommendations()
         val cursor=if(more) phoneRecommendationCursor ?: return
             else if(refresh && phoneRecommendationKey.mode==PortraitHomeMode.IMMERSIVE) phoneRecommendationContext else null
@@ -7505,6 +7517,7 @@ class MainActivity: Activity() {
                 tabRequest=cursor==null || !cursor.bottomUnlimited).copy(
                 // 官方消费队列默认二十条；待播放候选完整回传，磁盘缓存容量不限制请求过滤范围。
                 materials=(history.takeLast(RecommendationMaterial.CONSUMED_RECORD_COUNT)+candidates).distinct(),
+                accountKey=repository.feedAccount?.cacheKey ?: "guest",
                 firstScreenImpressionGids=phoneRecommendationContext?.firstScreenImpressionGids.orEmpty())
         } else null
         // 海报刷新有有效旧游标时才沿用续页位置；缓存恢复或末页刷新采用新游标。
@@ -7590,7 +7603,7 @@ class MainActivity: Activity() {
 
     /** 手机榜单按内容与子榜缓存；每批按真实游标逐页补足，续页保留已显示的顺序。 */
     private fun showPhoneRank(more: Boolean=false) {
-        if(phoneRankLoading || !phoneLayout() || phoneTab!="rank") return
+        if(!accountManager.loginRestored || phoneRankLoading || !phoneLayout() || phoneTab!="rank") return
         prepareMobileRankCachePhone()
         val content=phoneRankContent; val board=phoneRankBoard
         val account=repository.feedAccount
@@ -7603,7 +7616,7 @@ class MainActivity: Activity() {
         phoneMobileRankErrors.remove(key)
         fun applyPage(result: MobileRankPage, finished: Boolean) {
             if(!phoneLayout() || ticket!=generation || screen!="catalog" || phoneTab!="rank" ||
-                phoneRankContent!=activeContent || phoneRankBoard!=activeBoard || phoneDetailCollection || repository.feedAccount!=account) return
+                phoneRankContent!=activeContent || phoneRankBoard!=activeBoard || phoneDetailCollection || repository.feedAccount?.cacheKey!=account?.cacheKey) return
             // 缓存或旧榜单继续显示到刷新完成，避免首批较短的列表先移除、后补回已有卡片。
             if(!finished && !more && !previous?.items.isNullOrEmpty()) return
             phoneRankLoading=!finished; phoneRankReady=true
@@ -7634,7 +7647,8 @@ class MainActivity: Activity() {
             applyPage(result,finished=true)
         }, { problem ->
             if(phoneLayout() && ticket==generation && screen=="catalog" && phoneTab=="rank" &&
-                phoneRankContent==activeContent && phoneRankBoard==activeBoard && !phoneDetailCollection && repository.feedAccount==account) {
+                phoneRankContent==activeContent && phoneRankBoard==activeBoard && !phoneDetailCollection && repository.feedAccount?.cacheKey==account?.cacheKey) {
+                if(accountManager.handleAccountFailure(account,problem)) return@work
                 phoneRankLoading=false
                 phoneMobileRankErrors[mobileRankCacheKey()]=(if(more) "更多榜单加载失败" else "榜单加载失败")+
                     "："+problem.message.orEmpty().lineSequence().firstOrNull().orEmpty().take(120)+"\n点此重试"

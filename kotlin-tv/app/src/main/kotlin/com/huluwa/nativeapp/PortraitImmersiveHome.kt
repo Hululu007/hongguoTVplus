@@ -54,9 +54,11 @@ internal class PortraitImmersiveHome(
     private val swipeHint = PortraitUi.text(activity, "⌃  上滑，发现下一部", 12f, Color.WHITE)
     private val progress = ProgressBar(activity, null, android.R.attr.progressBarStyleHorizontal)
     private val hideHint = Runnable(::hideSwipeHint)
+    private var playbackAccount = activity.phoneFeedAccount()
     private val playback = TvHomePlayback(activity, ::repository, ::quality, ::speed, ::autoNext,
         ::initialProgress, ::onPreviewState, ::onAspectRatio, ::setKeepScreenOn, ::upcoming,
-        advanceCompleted = false, preRenderEnabled = true, renderViewsChanged = ::onRenderViewsChanged)
+        advanceCompleted = false, preRenderEnabled = true, renderViewsChanged = ::onRenderViewsChanged,
+        onCheckpoint = { progress, immediate -> activity.recordFeedProgressPhone(progress, playbackAccount, immediate) })
     private var items: List<Series> = emptyList()
     private var historyPrefix: List<Series> = emptyList()
     private val viewedSeriesIds = LinkedHashSet<String>()
@@ -302,6 +304,7 @@ internal class PortraitImmersiveHome(
         cancelRefresh()
         playback.setActive(false)
         playback.clearSelection()
+        playbackAccount = activity.phoneFeedAccount()
         replaceItems(emptyList(), "")
         progress.progress = 0
         paused.visibility = View.GONE

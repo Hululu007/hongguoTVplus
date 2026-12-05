@@ -53,6 +53,8 @@ internal class TvHomePlayback(
     private val preRenderEnabled: Boolean = false,
     /** 备用播放器创建、出首帧和释放时，由页面同步固定的渲染容器。 */
     private val renderViewsChanged: () -> Unit = {},
+    /** 仅前台实际播放产生检查点；第二个参数表示暂停、换剧、离页或完播。 */
+    private val onCheckpoint: (WatchProgress, Boolean) -> Unit = { _, _ -> },
 ) : Closeable {
     data class State(val seriesId: String, val label: String, val showCover: Boolean, val playing: Boolean, val failed: Boolean = false,
         val episodeIndex: Int = 0, val episodeCount: Int = 0, val ended: Boolean = false, val buffering: Boolean = false,
@@ -82,7 +84,7 @@ internal class TvHomePlayback(
     private var ended = false
     private var pendingStart: Runnable? = null
     private var pendingEpisode: Pair<Int, Long>? = null
-    /** 首页试播仅保留会话内的位置，不写入本机历史或云端。 */
+    /** 首页会话保留的位置；刷剧可通过检查点回调同步当前账号。 */
     private val previewProgress = linkedMapOf<String, WatchProgress>()
     private fun rememberedProgress(id: String) = previewProgress[id] ?: progress(id)
     private var currentState: State? = null
@@ -178,7 +180,7 @@ internal class TvHomePlayback(
     fun select(next: Series, episodeId: String? = null, episodeCount: Int = 0) {
         if (closed || series?.id == next.id && trialEpisodeId == episodeId) return
         selectedAt = android.os.SystemClock.elapsedRealtime()
-        checkpoint()
+        checkpoint(sync = true)
         lastSeriesId = series?.id
         stashCurrent()
         dropNextEpisode()
@@ -236,7 +238,7 @@ internal class TvHomePlayback(
     /** 清空频道时停止声音，并丢弃属于旧频道或旧账号的预取结果。 */
     fun clearSelection() {
         if (closed) return
-        checkpoint(); cancelLoad(); cancelPrefetchTask(); dropNextEpisode()
+        checkpoint(sync = true); cancelLoad(); cancelPrefetchTask(); dropNextEpisode()
         clearStream()
         surface.setKeepContentOnPlayerReset(false)
         series = null; trialEpisodeId = null; trialEpisodeCount = 0; detail = null; episodeId = ""; pendingEpisode = null
@@ -292,7 +294,7 @@ internal class TvHomePlayback(
         if (!next) {
             backgroundLoadingAllowed = false
             releaseStandby()
-            checkpoint()
+            checkpoint(sync = true)
             cancelLoad(); cancelPrefetchTask()
             player?.pause(); video?.setPlaybackActive(false)
             screenOn(false)
@@ -320,7 +322,7 @@ internal class TvHomePlayback(
         }
         userPaused = !userPaused
         if (userPaused) {
-            checkpoint(); cancelLoad(); player?.pause(); video?.setPlaybackActive(false)
+            checkpoint(sync = true); cancelLoad(); player?.pause(); video?.setPlaybackActive(false)
             publish("播放已暂停 · 确定继续")
         } else if (active) {
             startSelected()
@@ -331,7 +333,7 @@ internal class TvHomePlayback(
     fun pauseForActions() {
         if (closed) return
         userPaused = true
-        checkpoint(); cancelLoad(); player?.pause(); video?.setPlaybackActive(false)
+        checkpoint(sync = true); cancelLoad(); player?.pause(); video?.setPlaybackActive(false)
         publish("播放已暂停 · 确定继续")
     }
 
@@ -365,7 +367,7 @@ internal class TvHomePlayback(
         if (closed) return
         setActive(false)
         // 页面离开时精确保留当前位置，首秒内进入详情也能从原处恢复。
-        checkpoint(force = true)
+        checkpoint(force = true, sync = true)
         releaseStandby()
         dropNextEpisode()
         clearStream()
@@ -960,7 +962,7 @@ internal class TvHomePlayback(
                 override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
                     if (owns() && !playWhenReady && active &&
                         (reason == Player.PLAY_WHEN_READY_CHANGE_REASON_AUDIO_FOCUS_LOSS || reason == Player.PLAY_WHEN_READY_CHANGE_REASON_AUDIO_BECOMING_NOISY)) {
-                        userPaused = true; checkpoint(); video?.setPlaybackActive(false)
+                        userPaused = true; checkpoint(sync = true); video?.setPlaybackActive(false)
                         publish("播放已暂停 · 确定继续")
                     }
                 }
@@ -1023,7 +1025,7 @@ internal class TvHomePlayback(
         if (next != currentState) { currentState = next; status(next) }
     }
 
-    private fun checkpoint(completed: Boolean = ended, force: Boolean = false) {
+    private fun checkpoint(completed: Boolean = ended, force: Boolean = false, sync: Boolean = false) {
         val data = detail ?: return
         val p = player ?: return
         if (!firstFrame || episodeId.isBlank() || p.currentMediaItem?.mediaId != episodeId || failed) return
@@ -1032,8 +1034,10 @@ internal class TvHomePlayback(
         if (position < 1_000 && !completed && !force) return
         pendingEpisode = episodeIndex to position
         previewProgress.remove(data.series.id)
-        previewProgress[data.series.id] = WatchProgress(data.series, episodeId, episodeIndex, position, duration, completed, System.currentTimeMillis())
+        val saved = WatchProgress(data.series, episodeId, episodeIndex, position, duration, completed, System.currentTimeMillis())
+        previewProgress[data.series.id] = saved
         if (previewProgress.size > 40) previewProgress.remove(previewProgress.keys.first())
+        onCheckpoint(saved, sync || completed)
     }
 
     private fun showFailure(stage: String, problem: Throwable) {
@@ -1079,7 +1083,7 @@ internal class TvHomePlayback(
     }
     override fun close() {
         if (closed) return
-        checkpoint(); closed = true; active = false
+        checkpoint(sync = true); closed = true; active = false
         cancelLoad(); cancelPrefetchTask(); dropNextEpisode()
         main.removeCallbacks(checkpointTick); main.removeCallbacks(prefetchTick)
         releaseStandby()

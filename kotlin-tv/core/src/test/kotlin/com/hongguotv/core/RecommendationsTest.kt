@@ -99,7 +99,74 @@ class RecommendationsTest {
         repository.feedAccount = AccountCredentials("sessionid=fixture-account")
         repository.recommendations(channel = HomeFeedChannel.COMIC)
         assertEquals("1", endpoint.requests.single().url.queryParameter("user_is_login"))
-        assertEquals("sessionid=fixture-account", endpoint.requests.single().header("Cookie"))
+        val cookies = endpoint.requests.single().header("Cookie").orEmpty().split("; ").toSet()
+        assertTrue("sessionid=fixture-account" in cookies)
+        assertTrue("ttreq=fixture-guest" in cookies)
+        assertTrue("install_id=1905892595382586" in cookies)
+    }
+
+    @Test
+    fun changingAccountsRejectsTheOldCursorBeforeSendingAnotherRequest() {
+        val endpoint = RecommendationEndpoint(recommendationTabs())
+        val repository = recommendationRepository(endpoint)
+        repository.feedAccount = AccountCredentials("sessionid=account-a", userId = "1001")
+        val first = repository.recommendations()
+        repository.feedAccount = AccountCredentials("sessionid=account-b", userId = "1002")
+        assertThrows(IllegalArgumentException::class.java) { repository.recommendations(first.cursor) }
+        assertEquals(1, endpoint.requests.size)
+    }
+
+    @Test
+    fun refreshingTheSameUsersTicketKeepsTheCursorAndSendsTheNewTicket() {
+        val endpoint = RecommendationEndpoint(recommendationTabs(), recommendationNext(true, 24))
+        val repository = recommendationRepository(endpoint)
+        repository.feedAccount = AccountCredentials("sessionid=old-ticket", userId = "1001")
+        val first = repository.recommendations()
+        repository.feedAccount = AccountCredentials("sessionid=new-ticket", userId = "1001")
+        val next = repository.recommendations(first.cursor)
+        assertEquals(first.cursor?.accountGeneration, next.cursor?.accountGeneration)
+        val cookies = endpoint.requests[1].header("Cookie").orEmpty().split("; ").toSet()
+        assertTrue("sessionid=new-ticket" in cookies)
+        assertFalse("sessionid=old-ticket" in cookies)
+    }
+
+    @Test
+    fun loggingOutAndBackIntoTheSameAccountInvalidatesTheOldCursor() {
+        val endpoint = RecommendationEndpoint(recommendationTabs())
+        val repository = recommendationRepository(endpoint)
+        val account = AccountCredentials("sessionid=account-a", userId = "1001")
+        repository.feedAccount = account
+        val first = repository.recommendations()
+        repository.feedAccount = null
+        repository.feedAccount = account
+        assertThrows(IllegalArgumentException::class.java) { repository.recommendations(first.cursor) }
+        assertEquals(1, endpoint.requests.size)
+    }
+
+    @Test
+    fun childTransportsAndReboundRepositoriesFollowTheCurrentAccount() {
+        val endpoint = RecommendationEndpoint(recommendationTabs(), recommendationTabs())
+        val repository = recommendationRepository(endpoint)
+        val child = repository.childTransport(repository.http)
+        val rebound = repository.rebind(FakeSigner(), null)
+        repository.feedAccount = AccountCredentials("sessionid=account-a", userId = "1001")
+        child.recommendations()
+        repository.feedAccount = AccountCredentials("sessionid=account-b", userId = "1002")
+        rebound.recommendations()
+        assertTrue("sessionid=account-a" in endpoint.requests[0].header("Cookie").orEmpty().split("; "))
+        assertTrue("sessionid=account-b" in endpoint.requests[1].header("Cookie").orEmpty().split("; "))
+    }
+
+    @Test
+    fun anOldAccountsFilterContextCannotBeSentUnderANewAccount() {
+        val endpoint = RecommendationEndpoint()
+        val repository = recommendationRepository(endpoint)
+        val previous = AccountCredentials("sessionid=account-a", userId = "1001")
+        val context = RecommendationRequestContext("uuid", 1080, accountKey = previous.cacheKey,
+            materials = listOf(RecommendationMaterial("3901", "old-account-group")))
+        repository.feedAccount = AccountCredentials("sessionid=account-b", userId = "1002")
+        assertThrows(IllegalArgumentException::class.java) { repository.recommendations(requestContext = context) }
+        assertTrue(endpoint.requests.isEmpty())
     }
 
     @Test
