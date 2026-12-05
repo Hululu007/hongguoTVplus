@@ -64,11 +64,12 @@ class PortraitGlassNavigation(context: Context, private val content: View, priva
     private var liquid = 0f
     private var animationPosted = false
     private var lastAnimationTime = 0L
+    private var lifecycleReady = false
+    private var drawingVisible = false
     private val backdropPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG).apply {
         colorFilter = ColorMatrixColorFilter(ColorMatrix().apply { setSaturation(1.2f) })
     }
     private var paletteRevision = -1L
-    private val surfacePaint = Paint(Paint.ANTI_ALIAS_FLAG)
     private val tintPaint = Paint(Paint.ANTI_ALIAS_FLAG)
     private val sheenPaint = Paint(Paint.ANTI_ALIAS_FLAG)
     private val innerRimPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -106,16 +107,21 @@ class PortraitGlassNavigation(context: Context, private val content: View, priva
     private val dark get() = darkOverride ?: PortraitStyle.isDark
 
     private val preDraw = ViewTreeObserver.OnPreDrawListener {
-        if (isShown && width > 0 && height > 0) {
+        synchronizeVisibility()
+        if (drawingVisible && width > 0 && height > 0) {
             val renderer = optics
             if (renderer != null && isHardwareAccelerated) {
                 content.getLocationInWindow(sourceLocation)
                 getLocationInWindow(navLocation)
                 try {
+                    val wasReady = renderer.isReady
                     renderer.capture(content, width, height,
                         (sourceLocation[0] - navLocation[0]).toFloat(),
                         (sourceLocation[1] - navLocation[1]).toFloat(),
                         if (darkOverride == true) Color.BLACK else PortraitStyle.background)
+                    check(renderer.isReady) { "导航玻璃背景图层录制后仍不可用" }
+                    // 图层重建后必须重录导航自身的显示列表，不能继续复用空背景那一帧。
+                    if (!wasReady) invalidate()
                 } catch (error: RuntimeException) {
                     disableOptics(error)
                     updateBackdrop()
@@ -151,30 +157,70 @@ class PortraitGlassNavigation(context: Context, private val content: View, priva
         clipChildren = false
         clipToPadding = false
         elevation = 12f * density
+        // 父类构造期间也可能分发可见性回调，字段全部就绪后才处理生命周期。
+        lifecycleReady = true
     }
 
     override fun onAttachedToWindow() {
         super.onAttachedToWindow()
         observer = viewTreeObserver.also { it.addOnPreDrawListener(preDraw) }
-        if (!selectionBounds.isEmpty) scheduleSpring()
+        synchronizeVisibility()
     }
 
-    override fun onDetachedFromWindow() {
+    override fun onVisibilityChanged(changedView: View, visibility: Int) {
+        super.onVisibilityChanged(changedView, visibility)
+        synchronizeVisibility()
+    }
+
+    override fun onWindowVisibilityChanged(visibility: Int) {
+        super.onWindowVisibilityChanged(visibility)
+        synchronizeVisibility()
+    }
+
+    /** 缓存页通过隐藏和显示切换，不触发重新挂载，因此独立管理动画和图层恢复。 */
+    private fun synchronizeVisibility() {
+        if (!lifecycleReady) return
+        val visible = isAttachedToWindow && isShown && windowVisibility == View.VISIBLE
+        if (drawingVisible == visible) return
+        drawingVisible = visible
+        optics?.release()
+        if (visible) {
+            lastAnimationTime = 0L
+            updateSelection()
+            // 即使页签没变，也要恢复尚未完成的弹簧并重新录制玻璃背景。
+            scheduleSpring()
+            postInvalidateOnAnimation()
+        } else {
+            stopInteraction()
+        }
+    }
+
+    private fun stopInteraction() {
         removeCallbacks(animationFrame)
         removeCallbacks(holdGesture)
+        cancelChildTouch()
+        touchDownTime = 0L
         animationPosted = false
         lastAnimationTime = 0L
         dragging = false
         holding = false
         gestureClaimed = false
+        gestureCancelled = true
         press = 0f
         pulse = 0f
+        liquid = 0f
         selectionVelocity.setEmpty()
         selectionBounds.set(selectionTarget)
         pendingSelectionOrigin = null
+        pendingFromIndex = -1
         velocityTracker?.recycle()
         velocityTracker = null
         parent?.requestDisallowInterceptTouchEvent(false)
+    }
+
+    override fun onDetachedFromWindow() {
+        drawingVisible = false
+        stopInteraction()
         observer?.takeIf { it.isAlive }?.removeOnPreDrawListener(preDraw)
         observer = null
         optics?.release()
@@ -259,6 +305,7 @@ class PortraitGlassNavigation(context: Context, private val content: View, priva
     }
 
     private fun scheduleSpring() {
+        if (!drawingVisible) return
         if (Build.VERSION.SDK_INT >= 26 && !ValueAnimator.areAnimatorsEnabled()) {
             selectionBounds.set(selectionTarget)
             selectionVelocity.setEmpty()
@@ -276,7 +323,7 @@ class PortraitGlassNavigation(context: Context, private val content: View, priva
 
     /** 使用实际帧间隔和小步积分，快速连续点击也能接续当前速度。 */
     private fun advanceSpring() {
-        if (!isShown || selectionBounds.isEmpty) {
+        if (!drawingVisible || !isShown || selectionBounds.isEmpty) {
             lastAnimationTime = 0L
             return
         }
@@ -389,6 +436,7 @@ class PortraitGlassNavigation(context: Context, private val content: View, priva
             }
             gestureClaimed = false
             gestureCancelled = false
+            touchDownTime = 0L
             velocityTracker?.recycle()
             velocityTracker = null
         }
@@ -399,12 +447,17 @@ class PortraitGlassNavigation(context: Context, private val content: View, priva
         removeCallbacks(holdGesture)
         if (!gestureClaimed) {
             gestureClaimed = true
-            val cancel = MotionEvent.obtain(touchDownTime, SystemClock.uptimeMillis(),
-                MotionEvent.ACTION_CANCEL, lastTouchX, lastTouchY, 0)
-            super.dispatchTouchEvent(cancel)
-            cancel.recycle()
+            cancelChildTouch()
             parent?.requestDisallowInterceptTouchEvent(true)
         }
+    }
+
+    private fun cancelChildTouch() {
+        if (touchDownTime == 0L) return
+        val cancel = MotionEvent.obtain(touchDownTime, SystemClock.uptimeMillis(),
+            MotionEvent.ACTION_CANCEL, lastTouchX, lastTouchY, 0)
+        super.dispatchTouchEvent(cancel)
+        cancel.recycle()
     }
 
     private fun moveDroplet(x: Float) {
@@ -465,6 +518,7 @@ class PortraitGlassNavigation(context: Context, private val content: View, priva
         Log.w("PortraitGlass", "液态玻璃硬件效果不可用，回退软件模糊", error)
         optics?.release()
         optics = null
+        if (drawingVisible) postInvalidateOnAnimation()
     }
 
     override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
@@ -497,8 +551,6 @@ class PortraitGlassNavigation(context: Context, private val content: View, priva
             tint.array[channel * 5 + 4] = if (dark) 0f else activeChannels[channel] - scale * idleChannels[channel]
         }
         activeTabPaint.colorFilter = ColorMatrixColorFilter(tint)
-        // 实色只用于背景尚未就绪时的兜底，正常绘制保留玻璃透射。
-        surfacePaint.color = if (dark) Color.rgb(26, 29, 34) else Color.rgb(246, 249, 251)
         tintPaint.shader = LinearGradient(0f, 0f, 0f, h.toFloat(),
             if (dark) intArrayOf(Color.argb(178, 38, 40, 44), Color.argb(155, 28, 31, 35),
                 Color.argb(176, 24, 29, 35), Color.argb(190, 35, 41, 47))
@@ -532,19 +584,19 @@ class PortraitGlassNavigation(context: Context, private val content: View, priva
         updateDroplet()
         val shellSave = canvas.save()
         canvas.clipPath(glassPath)
+        // 先画原有的轻薄玻璃底板，硬件图层临时丢失时也不会整条变透明。
+        blurred?.let { canvas.drawBitmap(it, null, backdropBounds, backdropPaint) }
+        canvas.drawRoundRect(glassBounds, height / 2f, height / 2f, tintPaint)
+        canvas.drawOval(sheenBounds, sheenPaint)
         val hardwareShell = try {
             optics?.drawShell(canvas, dark) == true
         } catch (error: RuntimeException) {
             disableOptics(error)
             false
         }
-        if (!hardwareShell) {
-            val backdrop = blurred
-            if (backdrop != null) canvas.drawBitmap(backdrop, null, backdropBounds, backdropPaint)
-            else canvas.drawRoundRect(glassBounds, height / 2f, height / 2f, surfacePaint)
-            val radius = height / 2f
-            canvas.drawRoundRect(glassBounds, radius, radius, tintPaint)
-            canvas.drawOval(sheenBounds, sheenPaint)
+        if (!hardwareShell && optics != null && canvas.isHardwareAccelerated) {
+            // 静态页面也主动补一帧，让下一次预绘制重建失效图层。
+            postInvalidateOnAnimation()
         }
         val innerRadius = innerRimBounds.height() / 2f
         canvas.drawRoundRect(innerRimBounds, innerRadius, innerRadius, innerRimPaint)

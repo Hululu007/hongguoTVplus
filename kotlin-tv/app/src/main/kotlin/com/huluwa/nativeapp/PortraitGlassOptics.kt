@@ -15,6 +15,7 @@ import kotlin.math.ceil
 
 /** 隔离 Android 13 的图形类型，旧系统继续使用原有的位图模糊。 */
 internal interface PortraitGlassOptics {
+    val isReady: Boolean
     fun capture(content: View, width: Int, height: Int, offsetX: Float, offsetY: Float, background: Int)
     fun drawShell(canvas: Canvas, dark: Boolean): Boolean
     fun drawDroplet(canvas: Canvas, bounds: RectF, amount: Float, dark: Boolean): Boolean
@@ -49,11 +50,16 @@ private class ShaderPortraitGlassOptics(private val density: Float) : PortraitGl
     private val lastDroplet = RectF()
     private var lastAmount = -1f
 
+    // 可见性变化或图形资源回收后，布尔缓存不能代表实际显示列表仍然有效。
+    override val isReady: Boolean
+        get() = recorded && source.hasDisplayList() && shell.hasDisplayList() && droplet.hasDisplayList()
+
     override fun capture(content: View, width: Int, height: Int, offsetX: Float, offsetY: Float, background: Int) {
         val bufferWidth = ceil((width + padding * 2f) * scale).toInt().coerceAtLeast(1)
         val bufferHeight = ceil((height + padding * 2f) * scale).toInt().coerceAtLeast(1)
-        val resized = this.width != width || this.height != height || !recorded
-        if (resized) {
+        val rebuild = this.width != width || this.height != height || !isReady
+        recorded = false
+        if (rebuild) {
             this.width = width
             this.height = height
             for (node in arrayOf(source, shell, droplet)) {
@@ -73,8 +79,8 @@ private class ShaderPortraitGlassOptics(private val density: Float) : PortraitGl
         } finally {
             source.endRecording()
         }
-        if (resized) {
-            // 背景先完成首次录制，输出节点再引用它，避免首帧引用空的显示列表。
+        if (rebuild) {
+            // 切页恢复或任一显示列表失效后，背景与两个输出引用一并重建。
             recordSourceReference(shell, bufferWidth, bufferHeight)
             recordSourceReference(droplet, bufferWidth, bufferHeight)
         }
@@ -91,7 +97,7 @@ private class ShaderPortraitGlassOptics(private val density: Float) : PortraitGl
     }
 
     override fun drawShell(canvas: Canvas, dark: Boolean): Boolean {
-        if (!recorded || !canvas.isHardwareAccelerated) return false
+        if (!isReady || !canvas.isHardwareAccelerated) return false
         if (shellDark != dark) {
             shellShader.setFloatUniform("origin", padding * scale, padding * scale)
             shellShader.setFloatUniform("size", width * scale, height * scale)
@@ -110,7 +116,7 @@ private class ShaderPortraitGlassOptics(private val density: Float) : PortraitGl
     }
 
     override fun drawDroplet(canvas: Canvas, bounds: RectF, amount: Float, dark: Boolean): Boolean {
-        if (!recorded || !canvas.isHardwareAccelerated || amount < .01f) return false
+        if (!isReady || !canvas.isHardwareAccelerated || amount < .01f) return false
         if (bounds != lastDroplet || amount != lastAmount || dropletDark != dark) {
             dropletShader.setFloatUniform("origin", (padding + bounds.left) * scale, (padding + bounds.top) * scale)
             dropletShader.setFloatUniform("size", bounds.width() * scale, bounds.height() * scale)
