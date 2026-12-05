@@ -95,7 +95,7 @@ object PortraitUi {
                 tag = "nav-icon:${tab.key}"
                 importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
             }, lp(dp(activity, 25), dp(activity, 25)))
-            item.addView(text(activity, tab.label, 9f).apply {
+            item.addView(text(activity, tab.label, 10f).apply {
                 gravity = Gravity.CENTER
                 tag = "nav-label:${tab.key}"
                 importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO

@@ -41,6 +41,9 @@ private class ShaderPortraitGlassOptics(private val density: Float) : PortraitGl
     private val droplet = RenderNode("导航折射水滴")
     private val shellShader = RuntimeShader(SHELL_SHADER)
     private val dropletShader = RuntimeShader(DROPLET_SHADER)
+    private val dropletBlur = RenderEffect.createBlurEffect(
+        3f * density * scale, 3f * density * scale, Shader.TileMode.CLAMP,
+    )
     private var width = 0
     private var height = 0
     private var recorded = false
@@ -98,7 +101,7 @@ private class ShaderPortraitGlassOptics(private val density: Float) : PortraitGl
             shellShader.setFloatUniform("bevel", 9.5f * density * scale)
             shellShader.setFloatUniform("bend", 15f * density * scale)
             shellShader.setFloatUniform("dark", if (dark) 1f else 0f)
-            val blur = 6.5f * density * scale
+            val blur = 11f * density * scale
             shell.setRenderEffect(RenderEffect.createChainEffect(
                 RenderEffect.createRuntimeShaderEffect(shellShader, "scene"),
                 RenderEffect.createBlurEffect(blur, blur, Shader.TileMode.CLAMP),
@@ -119,7 +122,11 @@ private class ShaderPortraitGlassOptics(private val density: Float) : PortraitGl
             dropletShader.setFloatUniform("pixel", density * scale)
             dropletShader.setFloatUniform("amount", amount.coerceIn(0f, 1f))
             dropletShader.setFloatUniform("dark", if (dark) 1f else 0f)
-            droplet.setRenderEffect(RenderEffect.createRuntimeShaderEffect(dropletShader, "scene"))
+            // 水滴也做轻度磨砂，避免清晰的海报和页面文字重新穿透菜单。
+            droplet.setRenderEffect(RenderEffect.createChainEffect(
+                RenderEffect.createRuntimeShaderEffect(dropletShader, "scene"),
+                dropletBlur,
+            ))
             lastDroplet.set(bounds)
             lastAmount = amount
             dropletDark = dark
@@ -153,7 +160,7 @@ private class ShaderPortraitGlassOptics(private val density: Float) : PortraitGl
     }
 }
 
-/** 圆角边缘按距离场法线偏移采样，叠加少量色散与随背景亮度变化的透射色。 */
+/** 保留边缘折射和少量背景色，较厚的主题色遮罩保证菜单对比度。 */
 private const val SHELL_SHADER = """
 uniform shader scene;
 uniform float2 origin;
@@ -187,9 +194,10 @@ half4 main(float2 coord) {
         color.b = float(scene.eval(coord + shift * (1.0 - 0.08 * curve)).b);
     }
     float brightness = dot(color, float3(0.2126, 0.7152, 0.0722));
-    color = clamp(mix(float3(brightness), color, 1.26), 0.0, 1.0);
-    float3 tint = dark > 0.5 ? float3(0.095, 0.105, 0.12) : float3(0.985, 0.99, 1.0);
-    float tintAlpha = dark > 0.5 ? mix(0.40, 0.55, brightness) : mix(0.45, 0.28, brightness);
+    color = clamp(mix(float3(brightness), color, 1.08), 0.0, 1.0);
+    float3 tint = dark > 0.5 ? float3(0.10, 0.115, 0.135) : float3(0.965, 0.975, 0.985);
+    // 海报无论明暗都只保留少量环境色，菜单底板保持稳定亮度。
+    float tintAlpha = dark > 0.5 ? mix(0.86, 0.92, brightness) : mix(0.92, 0.86, brightness);
     color = mix(color, tint, tintAlpha);
     float highlight = max(dot(edge.yz, float2(-0.55, -0.835)), 0.0);
     color += float3(pow(rim, 6.0) * highlight * highlight * 0.24);
@@ -197,7 +205,7 @@ half4 main(float2 coord) {
 }
 """
 
-/** 水滴使用清晰背景，中心放大、边缘弯曲与高光均随按压和移动强度变化。 */
+/** 水滴保留轻微放大与弯曲，使用独立磨砂遮罩，拖动时也维持文字可读性。 */
 private const val DROPLET_SHADER = """
 uniform shader scene;
 uniform float2 origin;
@@ -230,16 +238,18 @@ half4 main(float2 coord) {
     float depth = max(-edge.x, 0.0);
     float rim = clamp(1.0 - depth / max(bevel, 1.0), 0.0, 1.0);
     float curve = rim * rim * rim;
-    float2 shift = (-p * 0.085 - edge.yz * curve * bend) * amount;
+    float2 shift = (-p * 0.055 - edge.yz * curve * bend) * amount;
     float3 color = float3(scene.eval(coord + shift).rgb);
-    float dispersion = 0.18 * curve * amount;
+    float dispersion = 0.10 * curve * amount;
     if (dispersion > 0.01) {
         color.r = float(scene.eval(coord + shift * (1.0 + dispersion)).r);
         color.b = float(scene.eval(coord + shift * (1.0 - dispersion)).b);
     }
     float brightness = dot(color, float3(0.2126, 0.7152, 0.0722));
-    color = clamp(mix(float3(brightness), color, 1.18), 0.0, 1.0);
-    color = mix(color, dark > 0.5 ? float3(0.09, 0.10, 0.12) : float3(0.99), 0.08 * amount);
+    color = clamp(mix(float3(brightness), color, 1.08), 0.0, 1.0);
+    // 选中水滴同样使用较厚的遮罩，不能在交互时变成透明窗口。
+    float3 tint = dark > 0.5 ? float3(0.17, 0.19, 0.22) : float3(0.91, 0.93, 0.95);
+    color = mix(color, tint, dark > 0.5 ? 0.84 : 0.88);
     float directional = max(dot(edge.yz, float2(-0.5, -0.866)), 0.0);
     float opposite = max(dot(edge.yz, float2(0.5, 0.866)), 0.0);
     float hairline = 1.0 - smoothstep(0.0, max(pixel, 0.5), depth);
