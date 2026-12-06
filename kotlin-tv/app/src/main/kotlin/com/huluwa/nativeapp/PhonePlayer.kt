@@ -17,6 +17,7 @@ import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ProgressBar
+import android.widget.TextClock
 import android.widget.TextView
 import androidx.media3.common.VideoSize
 import com.hongguotv.core.Detail
@@ -76,6 +77,7 @@ class PhonePlayer(
     private var bottom: LinearLayout? = null
     private var titleText: TextView? = null
     private var speedLabel: TextView? = null
+    private var currentTimeClock: TextClock? = null
     private var seriesTitleText: TextView? = null
     private var introText: TextView? = null
     private var introToggle: TextView? = null
@@ -831,7 +833,7 @@ class PhonePlayer(
         if (fullscreen) buildFullscreenControls(layer) else buildPortraitControls(layer)
     }
 
-    /** 顶部状态栏：返回 / 标题 / 倍速 / 更多（第三方参考实现同构，两套皮肤共用）。 */
+    /** 顶部状态栏：返回 / 标题 / 当前时间（仅横屏）/ 倍速 / 更多，两套皮肤共用。 */
     private fun buildTopBar(layer: FrameLayout) {
         val top = row().apply {
             background = GradientDrawable(
@@ -849,6 +851,18 @@ class PhonePlayer(
             setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL))
         }
         top.addView(titleText, rowLp(0, -2).apply { weight = 1f; leftMargin = dp(2) })
+
+        // 横屏时在倍速左侧显示系统时间，由原生时钟自动按分钟刷新。
+        currentTimeClock = TextClock(activity).apply {
+            format12Hour = "HH:mm"; format24Hour = "HH:mm"
+            textSize = 15f
+            setTextColor(Color.WHITE)
+            includeFontPadding = false
+            setSingleLine(true)
+            gravity = Gravity.CENTER
+            visibility = if (fullscreen) View.VISIBLE else View.GONE
+        }
+        top.addView(currentTimeClock, rowLp(-2, dp(44)).apply { marginStart = dp(12); marginEnd = dp(8) })
 
         // 倍速：时钟图标 + 「1×」文字，点击弹出本剧倍速选择器（与第三方参考实现一致）
         val speed = row().apply {
@@ -1052,6 +1066,7 @@ class PhonePlayer(
     /** 切换全屏后同步入口位置、退出图标与播放进度。 */
     private fun applyFullscreenUi() {
         updateVideoLayout()
+        currentTimeClock?.visibility = if (fullscreen) View.VISIBLE else View.GONE
         fullscreenButton?.setImageResource(if (fullscreen) R.drawable.ic_fullscreen_exit else R.drawable.ic_fullscreen)
         playPauseButton?.setImageResource(if (lastPlayRequested) R.drawable.ic_pause else R.drawable.ic_play_arrow)
         timeText?.text = "${formatTime(lastPosition)} / ${formatTime(lastDuration)}"
@@ -1230,7 +1245,7 @@ class PhonePlayer(
         videoAspectRatio = 0f; episodeSheetTopOnScreen = null; previewDocked = false
         episodeSheetProgress = 0f; episodePreviewOrigin = null
         topInsetPx = 0
-        topBar = null; bottom = null; titleText = null; speedLabel = null
+        topBar = null; bottom = null; titleText = null; speedLabel = null; currentTimeClock = null
         seriesTitleText = null; introText = null; introToggle = null; episodePickerText = null
         playPauseButton = null; timeText = null; fsEpisodeButton = null
         seekBar = null; favoriteButton = null; fullscreenButton = null; portraitFullscreenButton = null
