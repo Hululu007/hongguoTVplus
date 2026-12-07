@@ -731,7 +731,7 @@ class MainActivity: Activity() {
                 setContentView(root)
             } else setContentView(status!!)
             fun loadSettings() {
-                if(tvStartup) showTvStartupHome()
+                if(tvStartup) showTvStartupPage()
                 else { status?.text="正在读取本机设置…"; status?.setOnClickListener(null) }
                 StartupSettings.loadAsync(this) { result ->
                     if(!isDestroyed && !isFinishing) result.onSuccess {
@@ -739,7 +739,7 @@ class MainActivity: Activity() {
                     }.onFailure { problem ->
                         if(tvStartup) {
                             android.util.Log.e("HongguoTV","Startup settings failed to load",problem)
-                            showTvStartupHome(retry={ loadSettings() })
+                            showTvStartupPage(retry={ loadSettings() })
                         } else status?.apply {
                             text="本机设置读取失败，点击重试"
                             isFocusable=true; isFocusableInTouchMode=true; requestFocus()
@@ -761,6 +761,9 @@ class MainActivity: Activity() {
             tab=PageRestore.tab
             settingsFocusKey=PageRestore.focusKey
             PageRestore.tab=-1; PageRestore.focusKey=null
+        } else if(!phoneLayout()) {
+            // 只在创建电视界面时读取启动页，后台返回与主动重建仍恢复原页面。
+            tab=StartupSettings.tvStartupPage.tab
         }
         // 手机设置页里切了界面缩放：重建后等库加载完，直接回到手机设置页
         if(PageRestore.phoneSettings) { PageRestore.phoneSettings=false; pendingPhoneSettings=true }
@@ -825,7 +828,7 @@ class MainActivity: Activity() {
         activityInitialized=true
         playbackAlgorithms.addListener(playbackAlgorithmListener)
         playbackAlgorithms.addUnavailableListener(playbackAlgorithmUnavailableListener)
-        if(phoneLayout()) phoneLibraryLoading() else showTvStartupHome()
+        if(phoneLayout()) phoneLibraryLoading() else showTvStartupPage()
         // 更新检查已在 Application 中立即发起。发布即弹：结果一落地就尝试消费，
         // 页面未就绪时结果保留在中转站，由 markPageShown()/showCatalog() 等就绪点补弹。
         PendingAppUpdate.setListener { main.post { drainPendingUpdate() } }
@@ -878,8 +881,8 @@ class MainActivity: Activity() {
         root.addView(text("正在读取本机记录…",16f,PortraitStyle.muted).apply { gravity=Gravity.CENTER },
             FrameLayout.LayoutParams(-1,-1))
     }
-    /** 读取记录期间先展示首页布局，不接触未加载的 Library，也不写入空记录。 */
-    private fun showTvStartupHome(retry: (() -> Unit)?=null) {
+    /** 读取设置和记录期间按目标页签展示过渡界面，不接触未加载的 Library。 */
+    private fun showTvStartupPage(retry: (() -> Unit)?=null) {
         val container=base()
         val compact=widthDp()<800
         val horizontal=dp(if(compact) 16 else 24)
@@ -889,11 +892,24 @@ class MainActivity: Activity() {
         val selectedTab=PageRestore.startupTab ?: tab
         val header=TvCatalogHeader(this,selectedTab) { next ->
             PageRestore.startupTab=next; PageRestore.startupHomeAction=null
-            showTvStartupHome(retry)
+            showTvStartupPage(retry)
         }
         nav.addAll(header.navigation)
         container.addView(header)
         container.addView(View(this).apply { setBackgroundColor(TvStyle.outline) },lp(-1,dp(1)).apply { topMargin=dp(8); bottomMargin=dp(6) })
+        // 启动页尚未确定或选择了收藏、历史时，不先展示首页内容。
+        if(!StartupSettings.isLoaded || selectedTab!=0) {
+            val status=when {
+                retry!=null -> if(StartupSettings.isLoaded) "本机记录读取失败，请重试" else "本机设置读取失败，请重试"
+                !StartupSettings.isLoaded -> "正在读取本机设置…"
+                else -> "正在读取本机记录…"
+            }
+            container.addView(text(status,17f,muted).apply { gravity=Gravity.CENTER },lp(-1,0).apply { weight=1f })
+            val retryButton=if(retry!=null) addButton(container,"重试",onClick=retry) else null
+            nav.forEach { it.nextFocusDownId=retryButton?.id ?: it.id }
+            nav[TvCatalogHeader.normalize(selectedTab)].requestFocus()
+            return
+        }
         val home=HomeScreen(this,header,{ _, _ -> },{ _, _ -> },{ _, _ -> },{ _, _ -> },{})
         container.addView(home,lp(-1,0).apply { weight=1f })
         home.showStartup(retry!=null)
@@ -923,7 +939,7 @@ class MainActivity: Activity() {
     private fun showLibraryError(problem: Throwable) {
         if(!phoneLayout()) {
             android.util.Log.e("HongguoTV","Local records failed to load",problem)
-            showTvStartupHome(retry={ showTvStartupHome(); loadLibrary() })
+            showTvStartupPage(retry={ showTvStartupPage(); loadLibrary() })
             return
         }
         val body=base(); error(body,problem) { message(base(),"正在读取本机记录…"); loadLibrary() }
@@ -2931,6 +2947,20 @@ class MainActivity: Activity() {
             autoSkipButton.text="不兼容片源自动跳过  ·  ${if(extras.autoSkipUnplayable) "开启" else "关闭"}"
         }
         heading(look,"外观与界面",categories[1].second)
+        lateinit var startupPageButton: TextView
+        startupPageButton=setting(look,"启动页  ·  ${StartupSettings.tvStartupPage.label}") {
+            val current=StartupSettings.tvStartupPage
+            tvTools.choose("启动页",TvStartupPage.entries.map { entry ->
+                entry.label+(if(entry==current) "   ·   当前" else "")
+            },startupPageButton,{ choice ->
+                val selected=TvStartupPage.entries[choice]
+                if(selected!=current) {
+                    StartupSettings.tvStartupPage=selected
+                    startupPageButton.text="启动页  ·  ${selected.label}"
+                    Toast.makeText(this,"已设置启动页为${selected.label}，下次冷启动生效",Toast.LENGTH_SHORT).show()
+                }
+            },focusIndex=current.ordinal,message="选择下次冷启动时进入的默认页面")
+        }
         lateinit var themeButton: TextView
         themeButton=setting(look,"系统风格  ·  ${TvStyle.theme.label}") {
             library.theme=TvStyle.toggle().name

@@ -13,7 +13,7 @@ import java.util.concurrent.Executors
 object StartupSettings {
     private const val PREFS = "native-ui-v1"
     private const val MIGRATED = "migrated-v1"
-    private val keys = setOf("theme", "uiScale", "orientationMode", "phoneAppearance", "phoneHomeModeV2", "phoneHomeModePromptedV3", "phoneHomeSwipeHint", "backdropStyle",
+    private val keys = setOf("theme", "uiScale", "orientationMode", "tvStartupPage", "phoneAppearance", "phoneHomeModeV2", "phoneHomeModePromptedV3", "phoneHomeSwipeHint", "backdropStyle",
         "favoriteSort", "newReleaseWindow", "newReleaseDay", "nativeSigningMode", "nativePlaybackAlgorithmStrategy", "mineContentTab", "offlineDownloadConcurrency",
         "nativeCustomAlgorithms", "nativeCustomAlgorithm", "accountAutoSync", "accountAutoSyncSince", "accountAutoSyncOwner")
     private val main = Handler(Looper.getMainLooper())
@@ -34,6 +34,11 @@ object StartupSettings {
     })
 
     val isLoaded get() = values != null
+    /** 电视界面的冷启动入口，未设置或保存值无效时使用首页。 */
+    internal var tvStartupPage: TvStartupPage
+        get() = TvStartupPage.of(string("tvStartupPage"))
+        set(value) { set("tvStartupPage", value.name) }
+
     fun string(key: String, fallback: String = "") = values?.get(key) as? String ?: fallback
     fun int(key: String, fallback: Int = 0) = values?.get(key) as? Int ?: fallback
 
